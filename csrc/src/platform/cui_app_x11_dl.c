@@ -1224,3 +1224,15 @@ void cui__plat_wake(cui_app *app) {
         (void)r;
     }
 }
+void cui__plat_restore(cui_app *app) { (void)app; }
+void cui__plat_set_position(cui_app *app, int x, int y) { (void)app; (void)x; (void)y; }
+void cui__plat_placement(cui_app *app, cui_window_placement *out) { (void)app; if (out) memset(out, 0, sizeof(*out)); }
+bool cui__plat_present_part(cui_app *app, const void *bgra, int w, int h, int stride, int x, int y, int pw, int ph) {
+    (void)app; (void)bgra; (void)w; (void)h; (void)stride; (void)x; (void)y; (void)pw; (void)ph;
+    return false;
+}
+void cui__plat_maximize(cui_app *app) { (void)app; }
+void cui__plat_minimize(cui_app *app) { (void)app; }
+cui_window_state cui__plat_window_state(cui_app *app) { (void)app; return CUI_WINDOW_NORMAL; }
+void cui__plat_gl_release(cui_app *app) { (void)app; }
+double cui__plat_refresh_hz(cui_app *app) { (void)app; return 0.0; }

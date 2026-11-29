@@ -2,11 +2,6 @@
  * ruler and histogram sliders, signature pad, dropzone and avatar upload. */
 #include "cui_internal.h"
 
-#define cui__fs cui__fsz
-
-static cui_color cui__accent_or_fg(cui_ctx *ui) {
-    return ui->accent == CUI_ACCENT_NEUTRAL ? CUI_C(ui, FOREGROUND) : CUI_C(ui, ACCENT);
-}
 
 static int cui__label_wrap_begin(cui_ctx *ui, const char *label, cui_size width) {
     if (!label) return -1;
@@ -94,8 +89,8 @@ static bool cui__contains_nocase(const char *hay, const char *needle) {
         size_t k = 0;
         while (k < nl && h[k]) {
             char a = h[k], b = needle[k];
-            if (a >= 'A' && a <= 'Z') a += 32;
-            if (b >= 'A' && b <= 'Z') b += 32;
+            a = (char)cui__ascii_lower(a);
+            b = (char)cui__ascii_lower(b);
             if (a != b) break;
             k++;
         }
@@ -267,7 +262,6 @@ static int cui__month_days(int y, int m) {
     if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return 29;
     return dm[(m - 1 + 12) % 12];
 }
-static const char *cui__mon[12] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
 
 typedef struct { int view_y, view_m; bool init, picking; int hover; } cui__rcal_state;
 
@@ -311,7 +305,7 @@ static void cui__range_month(cui_ctx *ui, cui_id cal_id, cui__rcal_state *st, in
         bo.tooltip = "Previous month";
         if (cui_icon_button_ex(ui, CUI_ICON_CHEVRON_LEFT, &bo)) { if (--st->view_m < 1) { st->view_m = 12; st->view_y--; } }
     } else cui_gap(ui, 30);
-    int ht = cui__text_node(ui, cui__frame_printf(ui, "%s %d", cui__mon[m - 1], y), -1, CUI_FONT_MEDIUM, cui__fs(ui, ui->theme.text_body),
+    int ht = cui__text_node(ui, cui__frame_printf(ui, "%s %d", cui__month_name(ui, m - 1), y), -1, CUI_FONT_MEDIUM, cui__fs(ui, ui->theme.text_body),
                             CUI_C(ui, FOREGROUND), false);
     ui->nodes[ht].w = CUI_FILL;
     ui->nodes[ht].text_align = CUI_TEXT_CENTER;
@@ -328,9 +322,8 @@ static void cui__range_month(cui_ctx *ui, cui_id cal_id, cui__rcal_state *st, in
     cui__apply_box(ui, &ui->nodes[grid], &gb);
     ui->nodes[grid].w = CUI_FILL;
     cui__open(ui, grid);
-    static const char *wd[7] = { "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" };
     for (int k = 0; k < 7; k++) {
-        int t = cui__text_node(ui, wd[k], -1, CUI_FONT_BODY, cui__fs(ui, ui->theme.text_sm), CUI_C(ui, TEXT_MUTED), false);
+        int t = cui__text_node(ui, cui__weekday_min(ui, k), -1, CUI_FONT_BODY, cui__fs(ui, ui->theme.text_sm), CUI_C(ui, TEXT_MUTED), false);
         ui->nodes[t].text_align = CUI_TEXT_CENTER;
         ui->nodes[t].line_height = 2.2f;
     }
@@ -356,8 +349,7 @@ static void cui__range_month(cui_ctx *ui, cui_id cal_id, cui__rcal_state *st, in
         cui_id did = cui__hash(&days, sizeof days, cal_id);
         cui_interact r = cui__interact(ui, did, CUI_IF_FOCUSABLE);
         if (r.hovered) *new_hover = days;
-        float *hv = cui_state(ui, did, sizeof(float));
-        cui__tween(ui, hv, r.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
+        float hv_v = cui__hover_fade(ui, did, r.hovered, CUI__T_HOVER), *hv = &hv_v;
         bool in = have_s && days >= lo && days <= hi && (have_e && hi > lo);
         bool is_end = have_s && (days == s || (have_e && days == e));
         int wdk = cui__dow(days);
@@ -442,14 +434,15 @@ bool cui_range_calendar(cui_ctx *ui, const char *id_str, cui_date_range *range, 
 
 typedef struct { float hover; int preset; } cui__drp_state;
 
-static void cui__fmt_range(char *out, size_t cap, cui_date_range r) {
+static void cui__fmt_range(cui_ctx *ui, char *out, size_t cap, cui_date_range r) {
     if (!r.start.year) { out[0] = 0; return; }
-    if (!r.end.year) { snprintf(out, cap, "%.3s %d, %d", cui__mon[r.start.month - 1], r.start.day, r.start.year); return; }
+    const char *m0 = cui__month_short(ui, r.start.month - 1);
+    if (!r.end.year) { snprintf(out, cap, "%s %d, %d", m0, r.start.day, r.start.year); return; }
+    const char *m1 = cui__month_short(ui, r.end.month - 1);
     if (r.start.year == r.end.year)
-        snprintf(out, cap, "%.3s %d \xe2\x80\x93 %.3s %d, %d", cui__mon[r.start.month - 1], r.start.day, cui__mon[r.end.month - 1], r.end.day, r.end.year);
+        snprintf(out, cap, "%s %d \xe2\x80\x93 %s %d, %d", m0, r.start.day, m1, r.end.day, r.end.year);
     else
-        snprintf(out, cap, "%.3s %d, %d \xe2\x80\x93 %.3s %d, %d", cui__mon[r.start.month - 1], r.start.day, r.start.year,
-                 cui__mon[r.end.month - 1], r.end.day, r.end.year);
+        snprintf(out, cap, "%s %d, %d \xe2\x80\x93 %s %d, %d", m0, r.start.day, r.start.year, m1, r.end.day, r.end.year);
 }
 
 /* The preset ranges, as menu items in the current container. */
@@ -504,7 +497,7 @@ bool cui_date_range_picker_ex(cui_ctx *ui, const char *id_str, cui_date_range *r
     cui__open(ui, field);
     cui__icon_node(ui, CUI_ICON_CALENDAR, 16, CUI_C(ui, TEXT_MUTED));
     char txt[96];
-    cui__fmt_range(txt, sizeof txt, *range);
+    cui__fmt_range(ui, txt, sizeof txt, *range);
     bool has = txt[0] != 0;
     int t = cui__text_node(ui, has ? cui__frame_strdup(ui, txt, -1) : (o->placeholder ? o->placeholder : "Pick a date range"), -1, CUI_FONT_BODY,
                            cui__fs(ui, ui->theme.text_body), has ? CUI_C(ui, FOREGROUND) : CUI_C(ui, TEXT_MUTED), false);
@@ -589,8 +582,7 @@ static bool cui__time_column(cui_ctx *ui, const char *sid, int count, int value,
         if (sel) sel_index = idx;
         cui_id iid = cui__hash(&k, sizeof k, scid);
         cui_interact r = cui__interact(ui, iid, 0);
-        float *hv = cui_state(ui, iid, sizeof(float));
-        cui__tween(ui, hv, r.hovered ? 1.0f : 0.0f, CUI__T_HIGHLIGHT);
+        float hv_v = cui__hover_fade(ui, iid, r.hovered, CUI__T_HIGHLIGHT), *hv = &hv_v;
         int it = cui__node_new(ui, iid);
         cui_node *n = &ui->nodes[it];
         n->h = CUI_PX(32); n->w = CUI_FILL;
@@ -717,11 +709,12 @@ typedef struct {
     float pos;
     int rows;
     float row_h;
-    bool loop, join_l, join_r;
+    bool loop, join_l, join_r, focus_visible;
     cui_color band, fg, dim;
     float font_size;
 } cui__wheel_paint;
 
+/** Draw the wheel content and its keyboard focus ring together. */
 static void cui__paint_wheel(cui_ctx *ui, cui_node *n, void *data) {
     cui__wheel_paint *p = data;
     cui_rect r = n->rect;
@@ -744,8 +737,8 @@ static void cui__paint_wheel(cui_ctx *ui, cui_node *n, void *data) {
         if (fabsf(ang) > 1.45f) continue;
         float y = cy + sinf(ang) * radius;
         float a = cosf(ang);
-        float near = 1.0f - cui__clampf(fabsf(off), 0, 1);
-        cui_color c = cui_mix(p->dim, p->fg, near);
+        float closeness = 1.0f - cui__clampf(fabsf(off), 0, 1);
+        cui_color c = cui_mix(p->dim, p->fg, closeness);
         /* fade out before the rows reach the edges, so nothing looks cut */
         float edge = cui__clampf((p->rows * 0.5f - fabsf(off)) / 0.9f, 0, 1);
         c = cui_alpha(c, cui__clampf(a * a * 1.1f, 0, 1) * edge);
@@ -755,8 +748,10 @@ static void cui__paint_wheel(cui_ctx *ui, cui_node *n, void *data) {
         cui__draw_text_line(ui, CUI_FONT_BODY, p->font_size, r.x + (r.w - w) * 0.5f, y - lh * 0.5f, c, s, len, true);
     }
     cui_pop_clip(ui);
+    cui__draw_focus_ring(ui, r, n->radius, p->focus_visible ? 1.0f : 0.0f);
 }
 
+/** Build a wheel picker, apply input routed to its drum, and draw its focus ring with its rows. */
 bool cui_wheel_picker_ex(cui_ctx *ui, const char *id_str, const char *const *items, int count, int *index, const cui_wheel_opts *o) {
     cui_wheel_opts d;
     memset(&d, 0, sizeof d);
@@ -795,9 +790,9 @@ bool cui_wheel_picker_ex(cui_ctx *ui, const char *id_str, const char *const *ite
             st->pos.x = p; st->pos.v = 0;
             ui->active = id;
             ui->animating = true;
-            int near = (int)floorf(p + 0.5f);
-            if (o->loop) { near %= count; if (near < 0) near += count; }
-            *index = CUI_CLAMP(near, 0, count - 1);
+            int nearest = (int)floorf(p + 0.5f);
+            if (o->loop) { nearest %= count; if (nearest < 0) nearest += count; }
+            *index = CUI_CLAMP(nearest, 0, count - 1);
             target = st->pos.x;
         } else {
             st->dragging = false;
@@ -810,8 +805,9 @@ bool cui_wheel_picker_ex(cui_ctx *ui, const char *id_str, const char *const *ite
             st->vel = 0;
         }
     }
-    if (r.hovered && ui->scroll_dy != 0 && !st->dragging) {
-        st->wheel_acc -= ui->scroll_dy;
+    float wheel = r.hovered && !st->dragging ? cui__take_vertical_wheel(ui, id) : 0;
+    if (wheel != 0) {
+        st->wheel_acc -= wheel;
         int steps = (int)st->wheel_acc;
         if (steps == 0) steps = st->wheel_acc > 0 ? 1 : -1;
         st->wheel_acc = 0;
@@ -819,7 +815,6 @@ bool cui_wheel_picker_ex(cui_ctx *ui, const char *id_str, const char *const *ite
         if (o->loop) { k %= count; if (k < 0) k += count; target += (float)steps; }
         else { k = CUI_CLAMP(k, 0, count - 1); target = (float)k; }
         *index = k;
-        ui->scroll_dy = 0;
     }
     if (ui->focus == id) {
         int dk = 0;
@@ -842,13 +837,17 @@ bool cui_wheel_picker_ex(cui_ctx *ui, const char *id_str, const char *const *ite
     cui__wheel_paint *p = cui__frame_alloc(ui, sizeof *p);
     p->items = items; p->count = count; p->pos = st->pos.x; p->rows = rows; p->row_h = row_h; p->loop = o->loop;
     p->join_l = o->join_left; p->join_r = o->join_right;
+    p->focus_visible = r.focus_visible;
     p->band = CUI_C(ui, ACTIVE);
     p->fg = CUI_C(ui, FOREGROUND);
     p->dim = CUI_C(ui, TEXT_MUTED);
     p->font_size = cui__fs(ui, ui->theme.text_body + 2);
+    if (!cui_is_disabled(ui) && !st->dragging && count > 1) {
+        if (o->loop || *index > 0) n->flags |= CUI_HIT_WHEEL_UP;
+        if (o->loop || *index < count - 1) n->flags |= CUI_HIT_WHEEL_DOWN;
+    }
     n->paint = cui__paint_wheel;
     n->paint_data = p;
-    cui__focus_ring(ui, node, r.focus_visible ? 1.0f : 0.0f);
     ui->last_id = id;
     return *index != old;
 }
@@ -905,7 +904,17 @@ static void cui__paint_time_dial(cui_ctx *ui, cui_node *n, void *data) {
     if (p->mode == 1 && p->minute % 5 != 0) cui_draw_circle(ui, tip, 3, p->glyph);   /* a minute between labels */
 }
 
+static bool cui__time_dial_body(cui_ctx *ui, const char *id_str, int *hour, int *minute, float size);
+
+/* left to right in any interface: see cui__keep_ltr */
 bool cui_time_dial(cui_ctx *ui, const char *id_str, int *hour, int *minute, float size) {
+    int first = ui->node_count;
+    bool r = cui__time_dial_body(ui, id_str, hour, minute, size);
+    cui__keep_ltr(ui, first);
+    return r;
+}
+
+static bool cui__time_dial_body(cui_ctx *ui, const char *id_str, int *hour, int *minute, float size) {
     if (size <= 0) size = 248;
     cui_id id = cui_make_id(ui, id_str);
     cui_id face_id = id ^ 0xFACEu;
@@ -930,7 +939,7 @@ bool cui_time_dial(cui_ctx *ui, const char *id_str, int *hour, int *minute, floa
         cui_node *bn = &ui->nodes[b];
         bn->pad[1] = bn->pad[3] = 10; bn->pad[0] = bn->pad[2] = 2;
         bn->radius = CUI_CORNERS(10);
-        bn->bg = sel ? cui_mix(CUI_C(ui, SURFACE), cui__accent_or_fg(ui), ui->mode == CUI_THEME_DARK ? 0.2f : 0.12f) : (pr.hovered ? CUI_C(ui, HOVER) : cui__rgba(0, 0, 0, 0));
+        bn->bg = sel ? cui_mix(CUI_C(ui, SURFACE), cui__emphasis(ui), ui->mode == CUI_THEME_DARK ? 0.2f : 0.12f) : (pr.hovered ? CUI_C(ui, HOVER) : cui__rgba(0, 0, 0, 0));
         cui__mark_interactive(ui, b, CUI_IF_FOCUSABLE);
         if (pr.hovered) cui__set_cursor(ui, CUI_CURSOR_HAND);
         cui__open(ui, b);
@@ -1010,8 +1019,10 @@ typedef struct {
     int major;
     const char *format;
     cui_color tick, major_c, label, marker;
+    bool focus_visible;
 } cui__ruler_paint;
 
+/** Draw the scale and marker before adding the keyboard focus ring. */
 static void cui__paint_ruler(cui_ctx *ui, cui_node *n, void *data) {
     cui__ruler_paint *p = data;
     cui_rect r = n->rect;
@@ -1042,8 +1053,10 @@ static void cui__paint_ruler(cui_ctx *ui, cui_node *n, void *data) {
     cui_draw_rect(ui, (cui_rect){ cx - 1, r.y + 2, 2, 28 }, CUI_CORNERS(1), p->marker);
     cui_vec2 tri[3] = { { cx - 5, r.y }, { cx + 5, r.y }, { cx, r.y + 6 } };
     cui_draw_polygon(ui, tri, 3, p->marker);
+    cui__draw_focus_ring(ui, r, n->radius, p->focus_visible ? 1.0f : 0.0f);
 }
 
+/** Build a ruler slider: it takes vertical wheel input before the enclosing view and keeps every rounded value in range. */
 bool cui_ruler_slider_ex(cui_ctx *ui, const char *label, float *value, float min, float max, const cui_ruler_opts *o) {
     cui_ruler_opts d;
     memset(&d, 0, sizeof d);
@@ -1079,12 +1092,13 @@ bool cui_ruler_slider_ex(cui_ctx *ui, const char *label, float *value, float min
             target = *value;
         }
     }
-    if (r.hovered && (ui->scroll_dx != 0 || ui->scroll_dy != 0) && !st->dragging) {
-        float dv = (ui->scroll_dx != 0 ? -ui->scroll_dx : -ui->scroll_dy) * step;
+    float wheel = r.hovered && !st->dragging ? cui__take_vertical_wheel(ui, rid) : 0;
+    if (r.hovered && (ui->scroll_dx != 0 || wheel != 0) && !st->dragging) {
+        float dv = (wheel != 0 ? -wheel : -ui->scroll_dx) * step;
         *value = cui__clampf(*value + (dv > 0 ? CUI_MAX(dv, step) : CUI_MIN(dv, -step)), min, max);
-        *value = roundf((*value - min) / step) * step + min;
+        *value = cui__clampf(roundf((*value - min) / step) * step + min, min, max);
         target = *value;
-        ui->scroll_dx = ui->scroll_dy = 0;
+        if (wheel == 0) ui->scroll_dx = 0;
     }
     if (ui->focus == rid) {
         float k = (ui->mods & CUI_MOD_SHIFT) ? major : 1;
@@ -1117,16 +1131,20 @@ bool cui_ruler_slider_ex(cui_ctx *ui, const char *label, float *value, float min
     int tape = cui__leaf(ui, rid, CUI_FILL, CUI_PX(52));
     ui->nodes[tape].self_align = CUI_ALIGN_STRETCH;
     cui__mark_interactive(ui, tape, CUI_IF_FOCUSABLE | CUI_IF_DRAG);
+    if (!cui_is_disabled(ui) && !st->dragging) {
+        if (*value > min) ui->nodes[tape].flags |= CUI_HIT_WHEEL_UP;
+        if (*value < max) ui->nodes[tape].flags |= CUI_HIT_WHEEL_DOWN;
+    }
     if (r.hovered || st->dragging) cui__set_cursor(ui, CUI_CURSOR_RESIZE_EW);
     cui__ruler_paint *p = cui__frame_alloc(ui, sizeof *p);
     p->value = st->shown.x; p->min = min; p->max = max; p->step = step; p->spacing = spacing; p->major = major; p->format = fmt;
     p->tick = cui__control_edge(ui, st->hover);
     p->major_c = CUI_C(ui, TEXT_SECONDARY);
     p->label = CUI_C(ui, TEXT_MUTED);
-    p->marker = cui__accent_or_fg(ui);
+    p->marker = cui__emphasis(ui);
+    p->focus_visible = r.focus_visible;
     ui->nodes[tape].paint = cui__paint_ruler;
     ui->nodes[tape].paint_data = p;
-    cui__focus_ring(ui, tape, r.focus_visible ? 1.0f : 0.0f);
     cui__close(ui);
     ui->last_id = rid;
     return *value != old;
@@ -1160,6 +1178,7 @@ bool cui_histogram_slider_ex(cui_ctx *ui, const char *label, const float *bins, 
     memset(&d, 0, sizeof d);
     if (!o) o = &d;
     if (max <= min) max = min + 1;
+    if (bin_count < 0 || !bins) bin_count = 0;   /* a negative count would become a huge size below */
     const char *fmt = o->format ? o->format : "%.0f";
     cui_id id = cui_make_id(ui, label) ^ 0x4157u;
     int col = cui__node_new(ui, id);
@@ -1190,9 +1209,9 @@ bool cui_histogram_slider_ex(cui_ctx *ui, const char *label, const float *bins, 
     ui->nodes[bars].self_align = CUI_ALIGN_STRETCH;
     cui__hist_paint *p = cui__frame_alloc(ui, sizeof *p);
     p->bins = cui__frame_alloc(ui, sizeof(float) * (size_t)CUI_MAX(1, bin_count));
-    memcpy((float *)p->bins, bins, sizeof(float) * (size_t)bin_count);
+    if (bin_count > 0) memcpy((float *)p->bins, bins, sizeof(float) * (size_t)bin_count);
     p->n = bin_count; p->lo_t = anim[0]; p->hi_t = anim[1]; p->tmax = tmax;
-    p->on = cui__accent_or_fg(ui);
+    p->on = cui__emphasis(ui);
     p->off = CUI_C(ui, CONTROL_TRACK);
     ui->nodes[bars].paint = cui__paint_hist;
     ui->nodes[bars].paint_data = p;
@@ -1213,6 +1232,7 @@ typedef struct {
     int *ends; int nends, ecap;
     bool drawing;
     double last_t;
+    float ref_w;   /* pad width the strokes were recorded at: a narrower pad scales them down */
 } cui__sig_state;
 
 static void cui__sig_dtor(cui_ctx *ui, void *data) {
@@ -1221,7 +1241,7 @@ static void cui__sig_dtor(cui_ctx *ui, void *data) {
     s->pts = NULL; s->widths = NULL; s->ends = NULL;
 }
 
-typedef struct { cui_vec2 *pts; float *widths; int *ends; int nends, npts; cui_color ink, line, hint; const char *placeholder; bool empty; } cui__sig_paint;
+typedef struct { cui_vec2 *pts; float *widths; int *ends; int nends, npts; cui_color ink, line, hint; const char *placeholder; bool empty; float ref_w; } cui__sig_paint;
 
 static void cui__paint_signature(cui_ctx *ui, cui_node *n, void *data) {
     cui__sig_paint *p = data;
@@ -1235,19 +1255,23 @@ static void cui__paint_signature(cui_ctx *ui, cui_node *n, void *data) {
         cui__draw_text_line(ui, CUI_FONT_BODY, fs, r.x + (r.w - w) * 0.5f, base_y - 36, p->hint, p->placeholder, -1, false);
     }
     cui_push_clip(ui, r);
+    /* recorded on a wider pad (a rotated tablet): scale toward the baseline so it all shows */
+    float sc = p->ref_w > 0 && r.w < p->ref_w ? r.w / p->ref_w : 1, by = r.h * 0.72f, wk = CUI_MAX(sc, 0.5f);
+#define CUI__SIG_PT(q) ((cui_vec2){ r.x + (q).x * sc, r.y + by + ((q).y - by) * sc })
     int start = 0;
     for (int s = 0; s <= p->nends; s++) {
         int end = s < p->nends ? p->ends[s] : p->npts;
         if (end <= start) { start = end; continue; }
-        if (end - start == 1) cui_draw_circle(ui, (cui_vec2){ r.x + p->pts[start].x, r.y + p->pts[start].y }, p->widths[start] * 0.5f, p->ink);
+        if (end - start == 1) cui_draw_circle(ui, CUI__SIG_PT(p->pts[start]), p->widths[start] * 0.5f * wk, p->ink);
         for (int k = start + 1; k < end; k++) {
-            cui_vec2 a = { r.x + p->pts[k - 1].x, r.y + p->pts[k - 1].y }, b = { r.x + p->pts[k].x, r.y + p->pts[k].y };
-            float w = (p->widths[k - 1] + p->widths[k]) * 0.5f;
+            cui_vec2 a = CUI__SIG_PT(p->pts[k - 1]), b = CUI__SIG_PT(p->pts[k]);
+            float w = (p->widths[k - 1] + p->widths[k]) * 0.5f * wk;
             cui_draw_line(ui, a, b, w, p->ink);
             cui_draw_circle(ui, b, w * 0.5f, p->ink);
         }
         start = end;
     }
+#undef CUI__SIG_PT
     cui_pop_clip(ui);
 }
 
@@ -1274,17 +1298,21 @@ bool cui_signature_pad_ex(cui_ctx *ui, const char *id_str, const cui_signature_o
     bool changed = false;
     cui_interact r = cui__interact(ui, cid, CUI_IF_DRAG);
     cui_rect pr = cui__prev_rect(ui, cid);
+    if (st->npts == 0) st->ref_w = pr.w;
+    /* the pointer, in the space the strokes were recorded in */
+    float sc = st->ref_w > 0 && pr.w > 0 && pr.w < st->ref_w ? pr.w / st->ref_w : 1, by = pr.h * 0.72f;
+    cui_vec2 mp = { (ui->mx - pr.x) / sc, by + (ui->my - pr.y - by) / sc };
     if (r.hovered && ui->mpressed[0] && pr.w > 0) {
         st->drawing = true;
         if (st->npts > 0) {
             if (st->nends >= st->ecap) { st->ecap = st->ecap ? st->ecap * 2 : 32; st->ends = cui__realloc(ui, st->ends, sizeof(int) * (size_t)st->ecap); }
             st->ends[st->nends++] = st->npts;
         }
-        cui__sig_push(ui, st, (cui_vec2){ ui->mx - pr.x, ui->my - pr.y }, 2.6f);
+        cui__sig_push(ui, st, mp, 2.6f);
         st->last_t = ui->time;
         changed = true;
     } else if (st->drawing && ui->mdown[0]) {
-        cui_vec2 p = { ui->mx - pr.x, ui->my - pr.y };
+        cui_vec2 p = mp;
         cui_vec2 q = st->pts[st->npts - 1];
         float dx = p.x - q.x, dy = p.y - q.y, dist = sqrtf(dx * dx + dy * dy);
         if (dist > 1.5f) {
@@ -1321,7 +1349,7 @@ bool cui_signature_pad_ex(cui_ctx *ui, const char *id_str, const cui_signature_o
     p->line = CUI_C(ui, BORDER_STRONG);
     p->hint = CUI_C(ui, TEXT_MUTED);
     p->placeholder = o->placeholder ? o->placeholder : "Sign here";
-    p->empty = empty;
+    p->empty = empty; p->ref_w = st->ref_w;
     ui->nodes[canvas].paint = cui__paint_signature;
     ui->nodes[canvas].paint_data = p;
     if (!empty) {
@@ -1381,8 +1409,8 @@ bool cui_path_has_extension(const char *path, const char *accept) {
             size_t k = 0;
             for (; k < el; k++) {
                 char a = dot[k], b = p[k];
-                if (a >= 'A' && a <= 'Z') a += 32;
-                if (b >= 'A' && b <= 'Z') b += 32;
+                a = (char)cui__ascii_lower(a);
+                b = (char)cui__ascii_lower(b);
                 if (a != b) break;
             }
             if (k == el) return true;
@@ -1392,10 +1420,10 @@ bool cui_path_has_extension(const char *path, const char *accept) {
     return false;
 }
 
-/* Claims this frame's drop if it landed inside r. Returns accepted count. */
+/** Claim this frame's drop only for an enabled target. */
 static int cui__claim_drop(cui_ctx *ui, cui_rect r, const char *accept, int *rejected) {
     *rejected = 0;
-    if (ui->drop_count == 0 || ui->drop_claimed || r.w <= 0) return 0;
+    if (cui_is_disabled(ui) || ui->drop_count == 0 || ui->drop_claimed || r.w <= 0) return 0;
     if (!cui__rect_contains(r, ui->drop_x, ui->drop_y)) return 0;
     ui->drop_claimed = true;
     int ok = 0;
@@ -1434,7 +1462,7 @@ static void cui__dash_line(cui_ctx *ui, cui_vec2 a, cui_vec2 b, float th, cui_co
 }
 
 /* Dashed rounded rectangle: straight runs as dashes, corners as dashed arcs. */
-static void cui__draw_dashed_rrect(cui_ctx *ui, cui_rect r, float rad, cui_color c, float th, float dash, float gap) {
+void cui__draw_dashed_rrect(cui_ctx *ui, cui_rect r, float rad, cui_color c, float th, float dash, float gap) {
     rad = CUI_MIN(rad, CUI_MIN(r.w, r.h) * 0.5f);
     float x0 = r.x + th * 0.5f, y0 = r.y + th * 0.5f, x1 = r.x + r.w - th * 0.5f, y1 = r.y + r.h - th * 0.5f;
     float phase = 0;
@@ -1466,6 +1494,7 @@ static void cui__paint_dropzone(cui_ctx *ui, cui_node *n, void *data) {
 
 typedef struct { float hover, drag; cui_spring lift; double done_at; int done_count, rejected; } cui__drop_state;
 
+/** Build a dropzone and show drag feedback only while it can accept a drop. */
 int cui_dropzone_ex(cui_ctx *ui, const char *id_str, const cui_dropzone_opts *o) {
     cui_dropzone_opts d;
     memset(&d, 0, sizeof d);
@@ -1477,13 +1506,13 @@ int cui_dropzone_ex(cui_ctx *ui, const char *id_str, const cui_dropzone_opts *o)
     int rejected = 0;
     int got = cui__claim_drop(ui, pr, o->accept, &rejected);
     if (got || rejected) { st->done_at = ui->time; st->done_count = got; st->rejected = rejected; }
-    bool over = ui->drag_hover && cui__rect_contains(pr, ui->drag_x, ui->drag_y);
+    bool over = !cui_is_disabled(ui) && ui->drag_hover && cui__rect_contains(pr, ui->drag_x, ui->drag_y);
     cui__tween(ui, &st->hover, r.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
     cui__tween(ui, &st->drag, over ? 1.0f : 0.0f, CUI__T_STATE);
     cui__spring(ui, &st->lift, over ? 1.0f : 0.0f, CUI_SPRING_SNAPPY);
     bool recent = st->done_at > 0 && ui->time - st->done_at < 2.2;
     if (recent) cui__wakeup_after(ui, (float)(2.2 - (ui->time - st->done_at)) + 0.01f);
-    cui_color accent = cui__accent_or_fg(ui);
+    cui_color accent = cui__emphasis(ui);
     int box = cui__node_new(ui, id);
     cui_node *bn = &ui->nodes[box];
     bn->dir = o->compact ? CUI_ROW : CUI_COLUMN;
@@ -1555,6 +1584,7 @@ static void cui__paint_avatar_overlay(cui_ctx *ui, cui_node *n, void *data) {
         cui_draw_rect_border(ui, cui__rect_inset(r, -4), CUI_CORNERS(rad + 4), cui__rgba(0, 0, 0, 0), cui_alpha(p->ring, p->ring_t), 2);
 }
 
+/** Build an avatar image target that only accepts drops while enabled. */
 int cui_avatar_upload(cui_ctx *ui, const char *id_str, const char *name, cui_texture *image, float size) {
     if (size <= 0) size = 88;
     cui_id id = cui_make_id(ui, id_str);
@@ -1575,7 +1605,7 @@ int cui_avatar_upload(cui_ctx *ui, const char *id_str, const char *name, cui_tex
         }
     }
     if (r.clicked) result = -1;
-    bool over = ui->drag_hover && cui__rect_contains(pr, ui->drag_x, ui->drag_y);
+    bool over = !cui_is_disabled(ui) && ui->drag_hover && cui__rect_contains(pr, ui->drag_x, ui->drag_y);
     cui__tween(ui, &st->hover, (r.hovered || over) ? 1.0f : 0.0f, CUI__T_HOVER);
     cui__tween(ui, &st->drag, over ? 1.0f : 0.0f, CUI__T_STATE);
     if (st->pop.x == 0) st->pop.x = 1;
@@ -1589,7 +1619,7 @@ int cui_avatar_upload(cui_ctx *ui, const char *id_str, const char *name, cui_tex
     cui__mark_interactive(ui, wrap, CUI_IF_FOCUSABLE);
     if (r.hovered) cui__set_cursor(ui, CUI_CURSOR_HAND);
     cui__avup_paint *ap = cui__frame_alloc(ui, sizeof *ap);
-    ap->hover = st->hover; ap->scrim = cui__rgba(0, 0, 0, 255); ap->ring = cui__accent_or_fg(ui); ap->ring_t = st->drag;
+    ap->hover = st->hover; ap->scrim = cui__rgba(0, 0, 0, 255); ap->ring = cui__emphasis(ui); ap->ring_t = st->drag;
     wn->paint = cui__paint_avatar_overlay;
     wn->paint_data = ap;
     wn->flags |= CUI_NF_PAINT_AFTER;

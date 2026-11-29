@@ -111,6 +111,7 @@ struct cui_gl_renderer {
     GLuint_ program, vao, vbo, ebo;
     GLint_ u_viewport, u_tex;
     bool es;
+    bool software;   /* the driver draws on the CPU (llvmpipe, SwiftShader, ...) */
     struct { GLuint_ id; cui_texture_format fmt; int w, h; } *tex;
     int tex_count, tex_cap;
 };
@@ -160,6 +161,12 @@ static const char *cui__fs_src =
     "  float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);\n"
     "  return s * y;\n"
     "}\n"
+    "float bayer8(vec2 p) {\n"
+    "  ivec2 q = ivec2(mod(floor(p), 8.0));\n"
+    "  int a = q.x ^ q.y, y = q.y;\n"
+    "  int m = ((a & 1) << 5) | ((y & 1) << 4) | ((a & 2) << 2) | ((y & 2) << 1) | ((a & 4) >> 1) | ((y & 4) >> 2);\n"
+    "  return (float(m) + 0.5) / 64.0;\n"
+    "}\n"
     "void main() {\n"
     "  int mode = int(v_params.y + 0.5);\n"
     "  vec4 c = v_color;\n"
@@ -176,6 +183,10 @@ static const char *cui__fs_src =
     "    float s = max(v_params.x, 0.01);\n"
     "    float a = c.a * 0.5 * (1.0 - erf_(d / (s * 1.41421356)));\n"
     "    frag = vec4(c.rgb * a, a);\n"
+    "  } else if (mode == 5) {\n"
+    "    float t = bayer8(v_uv);\n"
+    "    float k = t >= v_params.x && t < c.a ? v_bcolor.a * clamp(0.5 - d, 0.0, 1.0) : 0.0;\n"
+    "    frag = vec4(v_bcolor.rgb * k, k);\n"
     "  } else {\n"
     "    float cov = clamp(0.5 - d, 0.0, 1.0);\n"
     "    vec4 t = texture(u_tex, v_uv);\n"
@@ -227,6 +238,11 @@ cui_gl_renderer *cui_gl_create(cui_gl_loader loader) {
         return NULL;
     }
     const char *ver = (const char *)r->gl.GetString(GL_VERSION_);
+    const char *rend = (const char *)r->gl.GetString(0x1F01 /* GL_RENDERER */);
+    if (rend) {
+        static const char *const soft[] = { "llvmpipe", "softpipe", "swrast", "SwiftShader", "Software Rasterizer", "GDI Generic", "Apple Software Renderer", "Microsoft Basic Render" };
+        for (size_t i = 0; i < sizeof soft / sizeof *soft; i++) if (strstr(rend, soft[i])) r->software = true;
+    }
     r->es = ver && strstr(ver, "OpenGL ES") != NULL;
     if (ver && !r->es) {
         int major = 0, minor = 0;
@@ -342,6 +358,8 @@ static void cui__gl_tex_destroy(void *user, cui_texture tex) {
     r->gl.DeleteTextures(1, &r->tex[slot].id);
     r->tex[slot].id = 0;
 }
+
+bool cui_gl_is_software(const cui_gl_renderer *r) { return r && r->software; }
 
 cui_renderer_iface cui_gl_iface(cui_gl_renderer *r) {
     cui_renderer_iface i;

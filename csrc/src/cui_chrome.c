@@ -4,7 +4,6 @@
  * reorder pattern of the reorderable list, laid on its side. */
 #include "cui_internal.h"
 
-#define cui__fs cui__fsz
 
 /* the menu bar and toolbar being built (they do not nest) */
 typedef struct cui__menubar_state cui__menubar_state;
@@ -13,14 +12,14 @@ typedef struct { cui__menubar_state *bar; cui__toolbar_build *tb; } cui__chrome_
 static cui__chrome_slots *cui__slots(cui_ctx *ui) { return cui_state(ui, 0xC4203E5u, sizeof(cui__chrome_slots)); }
 
 /* a hairline along one edge of a bar */
-typedef struct { cui_color c; bool top; } cui__edge_paint;
+typedef struct { cui_color c; bool top; } cui__bar_edge_paint;
 static void cui__paint_edge(cui_ctx *ui, cui_node *n, void *data) {
-    cui__edge_paint *p = data;
+    cui__bar_edge_paint *p = data;
     cui_rect r = n->rect;
     cui_draw_rect(ui, (cui_rect){ r.x, p->top ? r.y : r.y + r.h - 1, r.w, 1 }, CUI_CORNERS(0), p->c);
 }
 static void cui__bar_edge(cui_ctx *ui, int node, bool top) {
-    cui__edge_paint *p = CUI_PAINT_DATA(ui, cui__edge_paint);
+    cui__bar_edge_paint *p = CUI_PAINT_DATA(ui, cui__bar_edge_paint);
     p->c = CUI_C(ui, BORDER);
     p->top = top;
     ui->nodes[node].paint = cui__paint_edge;
@@ -42,8 +41,7 @@ static int cui__bar_row(cui_ctx *ui, cui_id id, float pad_y, float pad_x, bool e
     return row;
 }
 
-/* true when an open popup sits above the layer being built, so the keys are its */
-static bool cui__keys_covered(cui_ctx *ui) {
+bool cui__keys_covered(cui_ctx *ui) {
     int my_z = 0;
     for (int i = 0; i < ui->popup_count; i++) if (ui->popups[i].id == ui->current_layer) my_z = ui->popups[i].z;
     for (int i = 0; i < ui->popup_count; i++) if (ui->popups[i].open && ui->popups[i].z > my_z) return true;
@@ -56,7 +54,6 @@ static int cui__key_for_char(char c) {
     if (c >= '0' && c <= '9') return CUI_KEY_0 + (c - '0');
     return 0;
 }
-static char cui__lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
 
 /* ------------------------------------------------------------------------ */
 /* Menu bar                                                                 */
@@ -309,7 +306,7 @@ bool cui_menu_bar_menu_begin(cui_ctx *ui, const char *label, const cui_menu_bar_
     ui->nodes[t].line_height = 1.3f;
     if (mn && (st->kbd || st->alt_now) && !disabled) {
         int at = -1;
-        for (int c = 0; c < len && at < 0; c++) if (cui__lower(label[c]) == cui__lower(mn)) at = c;
+        for (int c = 0; c < len && at < 0; c++) if (cui__ascii_lower(label[c]) == cui__ascii_lower(mn)) at = c;
         if (at >= 0) {
             cui__mnemonic_paint *mp = CUI_PAINT_DATA(ui, cui__mnemonic_paint);
             mp->at = at; mp->len = 1; mp->c = CUI_C(ui, FOREGROUND);
@@ -348,8 +345,13 @@ void cui_menu_bar_menu_end(cui_ctx *ui) {
 
 #define CUI__TOOL_GAP 2.0f
 #define CUI__TOOL_OVERFLOW_MAX 64
+#define CUI__TOOL_PILL_PAD 5.0f     /* grouped and floating: between the pill's edge and its items */
+#define CUI__TOOL_WELL_PAD 3.0f     /* grouped: inside a raised group */
+#define CUI__TOOL_WELL_GAP 6.0f     /* grouped: between groups and the primary action */
+#define CUI__TOOL_GROUPED_W 40.0f   /* grouped: icon buttons are a little wider than tall */
 
-typedef struct { float total; int fire; } cui__toolbar_state;
+typedef struct { float total; int fire; float avail; } cui__toolbar_state;
+typedef struct { float hover, focus; } cui__cycle_state;
 typedef struct { const char *label, *icon; bool disabled, checked, sep; int index; } cui__tool_entry;
 
 struct cui__toolbar_build {
@@ -360,15 +362,49 @@ struct cui__toolbar_build {
     int index;
     cui__tool_entry over[CUI__TOOL_OVERFLOW_MAX];
     int over_count;
+    cui_toolbar_style style;
+    float item_w;              /* an icon button's width */
+    bool in_group;             /* between cui_toolbar_group_begin and _end */
+    bool group_open;           /* ...and its well was built (it was not in the overflow) */
 };
+
+/* the gap before the next item: groups in the grouped style sit further apart than items */
+static float cui__tool_gap(cui__toolbar_build *b) {
+    return b->style == CUI_TOOLBAR_GROUPED && !b->in_group ? CUI__TOOL_WELL_GAP : CUI__TOOL_GAP;
+}
 
 /* Room for one more item of width w? Items are measured the same way every
  * frame, visible or not, so the total (and the overflow decision) is stable. */
 static bool cui__tool_place(cui__toolbar_build *b, float w) {
-    b->x += (b->any ? CUI__TOOL_GAP : 0) + w;
+    b->x += (b->any ? cui__tool_gap(b) : 0) + w;
     b->any = true;
     if (!b->hiding && b->x > b->budget) b->hiding = true;
     return !b->hiding;
+}
+
+/* the width of a text button in the toolbar, measured the way the button lays itself out */
+static float cui__tool_text_w(cui_ctx *ui, cui__toolbar_build *b, const char *label, bool icon) {
+    bool roomy = b && b->style != CUI_TOOLBAR_PLAIN;
+    float pad = roomy ? 14 : 11, fs = roomy ? ui->theme.text_body : ui->theme.text_sm;
+    float w = 2 * pad + cui__text_width(ui, CUI_FONT_MEDIUM, cui__fs(ui, fs), label, cui__display_len(label), false);
+    if (icon) w += (roomy ? 16 : 14) + 6;
+    return w;
+}
+
+static cui_control_size cui__tool_size(cui__toolbar_build *b) {
+    return b && b->style != CUI_TOOLBAR_PLAIN ? CUI_SIZE_MD : CUI_SIZE_SM;
+}
+
+/* A pill as wide as its items cannot tell from its own width that it ran out of
+ * room, so it records what its parent offers (only layout knows), for the next frame. */
+static void cui__paint_tool_measure(cui_ctx *ui, cui_node *n, void *data) {
+    cui__toolbar_state *st = data;
+    if (n->parent < 0) return;
+    const cui_node *p = &ui->nodes[n->parent];
+    float avail = p->rect.w - p->pad[1] - p->pad[3];
+    float need = st->total + 2 * (CUI__TOOL_PILL_PAD + 1);
+    if (fabsf(avail - st->avail) > 0.5f && (need > avail || need > st->avail)) ui->animating = true;
+    st->avail = avail;
 }
 
 void cui_toolbar_begin(cui_ctx *ui, const char *id_str, const cui_toolbar_opts *o) {
@@ -379,14 +415,36 @@ void cui_toolbar_begin(cui_ctx *ui, const char *id_str, const cui_toolbar_opts *
     memset(b, 0, sizeof *b);
     b->id = cui_make_id(ui, id_str);
     b->st = cui_state(ui, b->id, sizeof(cui__toolbar_state));
-    b->h = ui->theme.control_sm;
+    b->style = o->style;
+    b->h = b->style == CUI_TOOLBAR_PLAIN ? ui->theme.control_sm : ui->theme.control_md;
+    b->item_w = b->style == CUI_TOOLBAR_GROUPED ? CUI__TOOL_GROUPED_W : b->h;
     float pad_x = 6;
     b->budget = 1e9f;
-    if (cui__has_prev_rect(ui, b->id)) {
-        float avail = cui__prev_rect(ui, b->id).w - 2 * pad_x;
-        if (b->st->total > avail + 0.5f) b->budget = avail - (b->h + CUI__TOOL_GAP);   /* leave room for "more" */
+    int row;
+    if (b->style == CUI_TOOLBAR_PLAIN) {
+        if (cui__has_prev_rect(ui, b->id)) {
+            float avail = cui__prev_rect(ui, b->id).w - 2 * pad_x;
+            if (b->st->total > avail + 0.5f) b->budget = avail - (b->h + CUI__TOOL_GAP);   /* leave room for "more" */
+        }
+        row = cui__bar_row(ui, b->id, 3, pad_x, !o->no_border, false);
+    } else {
+        float avail = b->st->avail - 2 * (CUI__TOOL_PILL_PAD + 1);
+        if (b->st->avail > 0 && b->st->total > avail + 0.5f) b->budget = avail - (b->item_w + CUI__TOOL_WELL_GAP);
+        bool grouped = b->style == CUI_TOOLBAR_GROUPED;
+        row = cui__node_new(ui, b->id);
+        cui_node *n = &ui->nodes[row];
+        n->dir = CUI_ROW;
+        n->align = CUI_ALIGN_CENTER;
+        n->gap = grouped ? CUI__TOOL_WELL_GAP : CUI__TOOL_GAP;
+        n->pad[0] = n->pad[1] = n->pad[2] = n->pad[3] = CUI__TOOL_PILL_PAD;
+        n->self_align = CUI__ALIGN_NOSTRETCH;
+        n->radius = CUI_CORNERS(grouped ? ui->theme.radius_surface : ui->theme.radius_panel);
+        n->bg = grouped ? CUI_C(ui, SURFACE_MUTED) : CUI_C(ui, SURFACE);
+        n->border = 1;
+        n->border_color = CUI_C(ui, BORDER);
+        n->paint = cui__paint_tool_measure;
+        n->paint_data = b->st;
     }
-    int row = cui__bar_row(ui, b->id, 3, pad_x, !o->no_border, false);
     cui__open(ui, row);
     cui_push_id(ui, id_str);
     cui__slots(ui)->tb = b;
@@ -399,22 +457,24 @@ static void cui__tool_overflow(cui_ctx *ui, cui__toolbar_build *b, const char *l
     e->icon = icon; e->disabled = disabled; e->checked = checked; e->sep = sep; e->index = index;
 }
 
+/* the next item's index, and whether it was chosen from the overflow menu last frame */
+static int cui__tool_index(cui__toolbar_build *b, bool *fired) {
+    int index = b ? b->index++ : 0;
+    *fired = b && b->st->fire == index + 1;
+    if (*fired) b->st->fire = 0;
+    return index;
+}
+
 bool cui_toolbar_button_ex(cui_ctx *ui, const char *icon, const cui_tool_opts *o) {
     cui_tool_opts d;
     memset(&d, 0, sizeof d);
     if (!o) o = &d;
     cui__toolbar_build *b = cui__slots(ui)->tb;
-    int index = b ? b->index++ : 0;
-    bool fired = b && b->st->fire == index + 1;   /* chosen from the overflow menu last frame */
-    if (fired) b->st->fire = 0;
+    bool fired;
+    int index = cui__tool_index(b, &fired);
     bool has_label = o->label && cui__display_len(o->label) > 0;
-    float h = ui->theme.control_sm;
-    float w = h;
-    if (has_label) {
-        /* the same measure as a small button: padding, icon, gap, label */
-        w = 22 + cui__text_width(ui, CUI_FONT_MEDIUM, cui__fs(ui, ui->theme.text_sm), o->label, cui__display_len(o->label), false);
-        if (icon) w += 14 + 6;
-    }
+    float w = b ? b->item_w : ui->theme.control_sm;
+    if (has_label) w = cui__tool_text_w(ui, b, o->label, icon != NULL);
     bool on = o->toggle && *o->toggle;
     bool disabled = o->disabled || cui_is_disabled(ui);
     bool clicked = false;
@@ -422,18 +482,22 @@ bool cui_toolbar_button_ex(cui_ctx *ui, const char *icon, const cui_tool_opts *o
         cui_button_opts bo;
         memset(&bo, 0, sizeof bo);
         bo.variant = CUI_BUTTON_GHOST;
-        bo.size = CUI_SIZE_SM;
+        bo.size = cui__tool_size(b);
         bo.disabled = o->disabled;
         bo.selected = on;
         bo.tooltip = o->tooltip;
         bo.shortcut = o->shortcut;
+        if (o->tone == CUI_TONE_ACCENT && (!o->toggle || on)) bo.color = cui__emphasis(ui);
+        else if (o->tone != CUI_TONE_NEUTRAL && (!o->toggle || on)) bo.color = cui__tone_color(ui, o->tone);
         if (has_label) {
             bo.icon = icon;
             clicked = cui_button_ex(ui, o->label, &bo);
         } else {
             if (!bo.tooltip) bo.tooltip = o->label;
+            if (b && b->item_w != b->h) bo.width = CUI_PX(b->item_w);
             clicked = cui_icon_button_ex(ui, icon ? icon : CUI_ICON_CIRCLE, &bo);
         }
+        if (o->flyout) cui_flyout_mark(ui);
     } else {
         const char *name = has_label ? o->label : o->tooltip ? o->tooltip : "";
         cui__tool_overflow(ui, b, name, icon, disabled, on, false, index);
@@ -443,16 +507,37 @@ bool cui_toolbar_button_ex(cui_ctx *ui, const char *icon, const cui_tool_opts *o
     return clicked;
 }
 
+/* the floating style's separators run the full height of the bar, from edge to edge */
+static void cui__paint_tool_divider(cui_ctx *ui, cui_node *n, void *data) {
+    cui_color c = *(cui_color *)data;
+    float top = n->rect.y, bottom = n->rect.y + n->rect.h;
+    for (int p = n->parent; p >= 0; p = ui->nodes[p].parent) {
+        if (ui->nodes[p].paint != cui__paint_tool_measure) continue;
+        top = ui->nodes[p].rect.y + 1;
+        bottom = ui->nodes[p].rect.y + ui->nodes[p].rect.h - 1;
+        break;
+    }
+    cui_draw_rect(ui, (cui_rect){ n->rect.x, top, 1, bottom - top }, CUI_CORNERS(0), c);
+}
+
 void cui_toolbar_separator(cui_ctx *ui) {
     cui__toolbar_build *b = cui__slots(ui)->tb;
-    float h = ui->theme.control_sm;
+    float h = b ? b->h : ui->theme.control_sm;
     if (b && !cui__tool_place(b, 1 + 2 * 5)) { cui__tool_overflow(ui, b, NULL, NULL, false, false, true, -1); return; }
     int box = cui__node_new(ui, 0);
     ui->nodes[box].pad[1] = ui->nodes[box].pad[3] = 5;
     ui->nodes[box].self_align = CUI_ALIGN_CENTER;
     cui__open(ui, box);
-    int l = cui__leaf(ui, 0, CUI_PX(1), CUI_PX(roundf(h * 0.55f)));
-    ui->nodes[l].bg = CUI_C(ui, BORDER);
+    if (b && b->style == CUI_TOOLBAR_FLOATING && !b->in_group) {
+        int l = cui__leaf(ui, 0, CUI_PX(1), CUI_PX(h));
+        cui_color *c = CUI_PAINT_DATA(ui, cui_color);
+        *c = CUI_C(ui, BORDER);
+        ui->nodes[l].paint = cui__paint_tool_divider;
+        ui->nodes[l].paint_data = c;
+    } else {
+        int l = cui__leaf(ui, 0, CUI_PX(1), CUI_PX(roundf(h * 0.55f)));
+        ui->nodes[l].bg = CUI_C(ui, BORDER);
+    }
     cui__close(ui);
 }
 
@@ -462,10 +547,203 @@ void cui_toolbar_spacer(cui_ctx *ui) {
     cui_spacer(ui);
 }
 
+void cui_toolbar_group_begin(cui_ctx *ui) {
+    cui__toolbar_build *b = cui__slots(ui)->tb;
+    if (!b || b->in_group) return;
+    if (b->style != CUI_TOOLBAR_GROUPED) {
+        if (b->any) cui_toolbar_separator(ui);
+        b->in_group = true;
+        return;
+    }
+    /* the well's padding and edge count toward the width, like an item */
+    b->x += (b->any ? CUI__TOOL_WELL_GAP : 0) + 2 * (CUI__TOOL_WELL_PAD + 1);
+    if (!b->hiding && b->x > b->budget) b->hiding = true;
+    b->any = false;
+    b->in_group = true;
+    if (b->hiding) { cui__tool_overflow(ui, b, NULL, NULL, false, false, true, -1); return; }
+    int g = cui__node_new(ui, 0);
+    cui_node *n = &ui->nodes[g];
+    n->dir = CUI_ROW;
+    n->align = CUI_ALIGN_CENTER;
+    n->gap = CUI__TOOL_GAP;
+    n->pad[0] = n->pad[1] = n->pad[2] = n->pad[3] = CUI__TOOL_WELL_PAD;
+    n->radius = CUI_CORNERS(ui->theme.radius_surface - CUI__TOOL_PILL_PAD);
+    n->bg = CUI_C(ui, SURFACE);
+    n->border = 1;
+    n->border_color = ui->mode == CUI_THEME_DARK ? CUI_C(ui, BORDER_SUBTLE) : CUI_C(ui, BORDER);
+    cui__open(ui, g);
+    b->group_open = true;
+}
+
+void cui_toolbar_group_end(cui_ctx *ui) {
+    cui__toolbar_build *b = cui__slots(ui)->tb;
+    if (!b || !b->in_group) return;
+    if (b->group_open) cui__close(ui);
+    b->group_open = false;
+    b->in_group = false;
+    b->any = true;
+}
+
+bool cui_toolbar_radio_ex(cui_ctx *ui, const char *id_str, const char *const *icons, int count, int *index, const cui_toolbar_radio_opts *o) {
+    cui_toolbar_radio_opts d;
+    memset(&d, 0, sizeof d);
+    if (!o) o = &d;
+    if (count <= 0 || !index) return false;
+    if (count > 32) count = 32;
+    cui__toolbar_build *b = cui__slots(ui)->tb;
+    int base = b ? b->index : 0, old = *index;
+    if (b) {
+        b->index += count;
+        if (b->st->fire > base && b->st->fire <= base + count) { *index = b->st->fire - base - 1; b->st->fire = 0; }
+    }
+    cui_control_size size = cui__tool_size(b);
+    float h = cui__control_height(ui, size);
+    if (!b || cui__tool_place(b, count * (h - 6) + 6)) {   /* the segmented control's square segments, inside its 3 point inset */
+        const char **none = cui__frame_alloc(ui, sizeof(const char *) * (size_t)count);
+        memset(none, 0, sizeof(const char *) * (size_t)count);
+        cui_segmented_opts so;
+        memset(&so, 0, sizeof so);
+        so.size = size;
+        so.icons = icons;
+        cui_segmented_ex(ui, id_str, none, count, index, &so);
+    } else {
+        bool disabled = cui_is_disabled(ui);
+        for (int k = 0; k < count; k++)
+            cui__tool_overflow(ui, b, o->labels ? o->labels[k] : "", icons ? icons[k] : NULL, disabled, k == *index, false, base + k);
+    }
+    return *index != old;
+}
+
+bool cui_toolbar_primary_ex(cui_ctx *ui, const char *icon, const cui_tool_opts *o) {
+    cui_tool_opts d;
+    memset(&d, 0, sizeof d);
+    if (!o) o = &d;
+    cui__toolbar_build *b = cui__slots(ui)->tb;
+    bool fired;
+    int index = cui__tool_index(b, &fired);
+    bool grouped = b && b->style == CUI_TOOLBAR_GROUPED;
+    cui_control_size size = grouped ? CUI_SIZE_LG : cui__tool_size(b);
+    bool has_label = o->label && cui__display_len(o->label) > 0;
+    float w = has_label ? cui__tool_text_w(ui, b, o->label, icon != NULL) + (grouped ? 8 : 0) : cui__control_height(ui, size);
+    bool disabled = o->disabled || cui_is_disabled(ui);
+    bool clicked = false;
+    if (!b || cui__tool_place(b, w)) {
+        cui_button_opts bo;
+        memset(&bo, 0, sizeof bo);
+        bo.variant = CUI_BUTTON_PRIMARY;
+        bo.size = size;
+        bo.disabled = o->disabled;
+        bo.tooltip = o->tooltip ? o->tooltip : has_label ? NULL : o->label;
+        bo.shortcut = o->shortcut;
+        bo.color = CUI_C(ui, BACKGROUND);
+        if (has_label) { bo.icon = icon; clicked = cui_button_ex(ui, o->label, &bo); }
+        else clicked = cui_icon_button_ex(ui, icon ? icon : CUI_ICON_SPARKLES, &bo);
+        /* filled with the text color rather than the accent: the one solid thing on the bar */
+        cui_node *n = &ui->nodes[ui->last_node];
+        cui_color fg = CUI_C(ui, FOREGROUND), bg = CUI_C(ui, BACKGROUND);
+        n->bg = ui->active == ui->last_id ? cui_mix(fg, bg, 0.06f) : ui->hot == ui->last_id ? cui_mix(fg, bg, 0.14f) : fg;
+        if (grouped) n->radius = CUI_CORNERS(ui->theme.radius_surface - CUI__TOOL_PILL_PAD);
+        if (o->flyout) cui_flyout_mark(ui);
+    } else {
+        cui__tool_overflow(ui, b, has_label ? o->label : o->tooltip ? o->tooltip : "", icon, disabled, false, false, index);
+    }
+    return (clicked || fired) && !disabled;
+}
+
+bool cui_toolbar_cycle_ex(cui_ctx *ui, const char *id_str, const char *const *items, int count, int *index, const cui_tool_opts *o) {
+    cui_tool_opts d;
+    memset(&d, 0, sizeof d);
+    if (!o) o = &d;
+    if (count <= 0 || !items || !index) return false;
+    cui__toolbar_build *b = cui__slots(ui)->tb;
+    bool fired;
+    int idx = cui__tool_index(b, &fired);
+    if (*index < 0 || *index >= count) *index = 0;
+    const char *cur = items[*index] ? items[*index] : "";
+    bool disabled = o->disabled || cui_is_disabled(ui);
+    bool clicked = false;
+    /* tighter than a text button: a value and a small chevron, so a row of pickers stays short */
+    float h = b ? b->h : ui->theme.control_sm, fs = cui__fs(ui, b && b->style != CUI_TOOLBAR_PLAIN ? ui->theme.text_body : ui->theme.text_sm);
+    float w = 10 + ceilf(cui__text_width(ui, CUI_FONT_MEDIUM, fs, cur, -1, false)) + 4 + 14 + 6;
+    if (!b || cui__tool_place(b, w)) {
+        cui_id cid = cui_make_id(ui, id_str);   /* the id stays while the label changes, so focus stays on it */
+        cui_push_disabled(ui, disabled);
+        cui_interact r = cui__interact(ui, cid, CUI_IF_FOCUSABLE);
+        cui_pop_disabled(ui);
+        cui__cycle_state *cs = cui_state(ui, cid, sizeof *cs);
+        cui__tween(ui, &cs->hover, r.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
+        cui__tween(ui, &cs->focus, r.focus_visible ? 1.0f : 0.0f, CUI__T_FOCUS);
+        int i = cui__node_new(ui, cid);
+        cui_node *n = &ui->nodes[i];
+        n->dir = CUI_ROW; n->align = CUI_ALIGN_CENTER; n->gap = 4;
+        n->h = CUI_PX(h); n->w = CUI_PX(w);
+        n->pad[3] = 10; n->pad[1] = 6;
+        n->radius = CUI_CORNERS(CUI__R_CONTROL(ui, h));
+        n->bg = r.pressed ? CUI_C(ui, ACTIVE) : cui_alpha(CUI_C(ui, HOVER), cs->hover);
+        n->opacity = disabled ? CUI__DISABLED : 1.0f;
+        n->self_align = CUI_ALIGN_CENTER;
+        cui__mark_interactive(ui, i, CUI_IF_FOCUSABLE);
+        if (r.hovered) cui__set_cursor(ui, disabled ? CUI_CURSOR_NOT_ALLOWED : CUI_CURSOR_HAND);
+        cui__focus_ring(ui, i, cs->focus);
+        cui__open(ui, i);
+        cui_color fg = o->tone != CUI_TONE_NEUTRAL ? cui__tone_color(ui, o->tone) : cui_mix(CUI_C(ui, TEXT_SECONDARY), CUI_C(ui, FOREGROUND), cs->hover);
+        int t = cui__text_node(ui, cur, -1, CUI_FONT_MEDIUM, fs, fg, false);
+        ui->nodes[t].flags |= CUI_NF_TABULAR;
+        ui->nodes[t].line_height = 1.3f;
+        cui__icon_node(ui, CUI_ICON_CHEVRON_DOWN, 14, CUI_C(ui, TEXT_MUTED));
+        cui__close(ui);
+        ui->last_id = cid;
+        ui->last_node = i;
+        if (o->tooltip) cui_tooltip(ui, o->shortcut ? cui__frame_printf(ui, "%s  \xc2\xb7  %s", o->tooltip, o->shortcut) : o->tooltip);
+        clicked = r.clicked;
+        if (o->flyout) cui_flyout_mark(ui);
+    } else {
+        const char *name = o->tooltip ? cui__frame_printf(ui, "%s: %s", o->tooltip, cur) : cur;
+        cui__tool_overflow(ui, b, name, NULL, disabled, false, false, idx);
+    }
+    if ((clicked || fired) && !disabled) { *index = (*index + 1) % count; return true; }
+    return false;
+}
+
+bool cui__toolbar_reserve(cui_ctx *ui, float w) {
+    cui__toolbar_build *b = cui__slots(ui)->tb;
+    return !b || cui__tool_place(b, w);
+}
+
+/* a small triangle tucked into the end-side bottom corner of a button */
+typedef struct { int anchor; cui_color c; } cui__flyout_paint;
+static void cui__paint_flyout_mark(cui_ctx *ui, cui_node *n, void *data) {
+    (void)n;
+    cui__flyout_paint *p = data;
+    const cui_node *a = &ui->nodes[p->anchor];
+    float s = 5, in = 5;
+    float x = a->rtl ? a->rect.x + in : a->rect.x + a->rect.w - in, y = a->rect.y + a->rect.h - in;
+    float dx = a->rtl ? s : -s;
+    cui_vec2 pts[3] = { { x, y }, { x + dx, y }, { x, y - s } };
+    cui_color c = p->c;
+    c.a = (uint8_t)(c.a * (a->opacity > 0 ? a->opacity : 1));
+    cui_draw_polygon(ui, pts, 3, c);
+}
+
+void cui_flyout_mark(cui_ctx *ui) {
+    int a = ui->last_node;
+    if (a < 0 || a >= ui->node_count) return;
+    int m = cui__absolute(ui, 0, 0, 0, 0, 0);
+    ui->nodes[m].abs_anchor = a;
+    ui->nodes[m].flags |= CUI_NF_OVERLAY;   /* over the button's hover fill */
+    cui__flyout_paint *p = CUI_PAINT_DATA(ui, cui__flyout_paint);
+    p->anchor = a;
+    p->c = cui_alpha(CUI_C(ui, TEXT_MUTED), 0.9f);
+    ui->nodes[m].paint = cui__paint_flyout_mark;
+    ui->nodes[m].paint_data = p;
+    ui->last_node = a;   /* the mark is part of the component: it stays the previous one */
+}
+
 void cui_toolbar_end(cui_ctx *ui) {
     cui__chrome_slots *s = cui__slots(ui);
     cui__toolbar_build *b = s->tb;
     if (!b) return;
+    if (b->in_group) cui_toolbar_group_end(ui);
     b->st->total = b->x;
     if (b->over_count > 0) {
         cui_id pid = b->id ^ 0x0F10Fu;
@@ -474,9 +752,10 @@ void cui_toolbar_end(cui_ctx *ui) {
         cui_button_opts bo;
         memset(&bo, 0, sizeof bo);
         bo.variant = CUI_BUTTON_GHOST;
-        bo.size = CUI_SIZE_SM;
+        bo.size = cui__tool_size(b);
         bo.selected = open;
         bo.tooltip = "More tools";
+        if (b->item_w != b->h) bo.width = CUI_PX(b->item_w);
         bool clicked = cui_icon_button_ex(ui, CUI_ICON_ELLIPSIS, &bo);
         ui->nodes[ui->last_node].scale = 1.0f;   /* a menu trigger answers with color */
         cui_id anchor = ui->last_id;
@@ -513,11 +792,25 @@ void cui_toolbar_end(cui_ctx *ui) {
 
 #define CUI__STATUS_ITEM_H 22.0f
 
+/* A status bar narrower than its items (a phone, a narrow window) first shows icons without their
+   labels, then leaves out items from the end, as editors do; nothing is squeezed to "Sa...".
+   The budget is last frame's width; `need` is what every item asked for, also last frame. */
+typedef struct { float need; } cui__status_bar_state;
+struct cui_status_build { float avail, used, need; bool compact; cui__status_bar_state *st; struct cui_status_build *prev; };
+
 void cui_status_bar_begin(cui_ctx *ui, const char *id_str, const cui_status_bar_opts *o) {
     cui_status_bar_opts d;
     memset(&d, 0, sizeof d);
     if (!o) o = &d;
     cui_id id = cui_make_id(ui, id_str);
+    struct cui_status_build *b = cui__frame_alloc(ui, sizeof *b);
+    memset(b, 0, sizeof *b);
+    b->st = cui_state(ui, id ^ 0x5BA8u, sizeof *b->st);
+    cui_rect pr = cui__prev_rect(ui, id);
+    b->avail = pr.w > 0 ? pr.w - 12 : 1e9f;
+    b->compact = b->avail + 0.5f < b->st->need;
+    b->prev = (struct cui_status_build *)ui->building.status_bar;
+    ui->building.status_bar = b;
     int row = cui__bar_row(ui, id, 3, 6, !o->no_border, true);
     ui->nodes[row].gap = 4;
     cui__open(ui, row);
@@ -525,8 +818,24 @@ void cui_status_bar_begin(cui_ctx *ui, const char *id_str, const cui_status_bar_
 }
 
 void cui_status_bar_end(cui_ctx *ui) {
+    struct cui_status_build *b = (struct cui_status_build *)ui->building.status_bar;
+    if (b) { b->st->need = b->need; ui->building.status_bar = b->prev; }
     cui_pop_id(ui);
     cui__close(ui);
+}
+
+/* Books an item's width. *icon_only says to drop its label; false means leave the item out. */
+static bool cui__status_fits(cui_ctx *ui, float label_w, bool has_icon, float extra, bool *icon_only) {
+    struct cui_status_build *b = (struct cui_status_build *)ui->building.status_bar;
+    *icon_only = false;
+    if (!b) return true;
+    float full = 12 + (has_icon ? 18 : 0) + label_w + extra + (b->need > 0 ? 4 : 0);
+    b->need += full;
+    float w = full;
+    if (b->compact && has_icon && label_w > 0) { *icon_only = true; w = 12 + 12 + extra + (b->used > 0 ? 4 : 0); }
+    if (b->compact && b->used + w > b->avail) return false;
+    b->used += w;
+    return true;
 }
 
 void cui_status_bar_spacer(cui_ctx *ui) { cui_spacer(ui); }
@@ -552,10 +861,13 @@ void cui_status_bar_text_ex(cui_ctx *ui, const char *text, const cui_status_item
     cui_status_item_opts d;
     memset(&d, 0, sizeof d);
     if (!o) o = &d;
+    bool icon_only;
+    float tw = text ? cui__text_width(ui, CUI_FONT_BODY, cui__fs(ui, ui->theme.text_sm), text, cui__display_len(text), true) : 0;
+    if (!cui__status_fits(ui, tw, o->icon != NULL, 0, &icon_only)) return;
     int i = cui__status_row(ui, 0);
     cui__open(ui, i);
     if (o->icon) cui__icon_node(ui, o->icon, 12, o->tone ? cui__tone_color(ui, o->tone) : CUI_C(ui, TEXT_SECONDARY));
-    if (text) cui__status_label(ui, text, cui__display_len(text), CUI_C(ui, TEXT_SECONDARY));
+    if (text && !icon_only) cui__status_label(ui, text, cui__display_len(text), CUI_C(ui, TEXT_SECONDARY));
     cui__close(ui);
 }
 
@@ -566,6 +878,9 @@ bool cui_status_bar_item_ex(cui_ctx *ui, const char *label, const cui_status_ite
     memset(&d, 0, sizeof d);
     if (!o) o = &d;
     if (!label) label = "";
+    bool icon_only;
+    float lw = label[0] ? cui__text_width(ui, CUI_FONT_BODY, cui__fs(ui, ui->theme.text_sm), label, cui__display_len(label), true) : 0;
+    if (!cui__status_fits(ui, lw, o->icon != NULL, 0, &icon_only)) return false;
     cui_id id = cui_make_id(ui, label[0] ? label : (o->tooltip ? o->tooltip : "#status-item"));
     bool disabled = o->disabled || cui_is_disabled(ui);
     cui_push_disabled(ui, disabled);
@@ -583,12 +898,13 @@ bool cui_status_bar_item_ex(cui_ctx *ui, const char *label, const cui_status_ite
     cui__open(ui, i);
     cui_color fg = cui_mix(CUI_C(ui, TEXT_SECONDARY), CUI_C(ui, FOREGROUND), st->hover);
     if (o->icon) cui__icon_node(ui, o->icon, 12, o->tone ? cui__tone_color(ui, o->tone) : fg);
-    if (label[0] && cui__display_len(label) > 0) cui__status_label(ui, label, cui__display_len(label), fg);
+    if (label[0] && cui__display_len(label) > 0 && !icon_only) cui__status_label(ui, label, cui__display_len(label), fg);
     cui__close(ui);
     cui__focus_ring(ui, i, st->focus);
     ui->last_id = id;
     ui->last_node = i;
     if (o->tooltip) cui_tooltip(ui, o->tooltip);
+    else if (icon_only) cui_tooltip(ui, label);   /* the label it no longer shows */
     return r.clicked && !disabled;
 }
 
@@ -619,6 +935,9 @@ void cui_status_bar_progress_ex(cui_ctx *ui, float value, const cui_status_progr
     cui_status_progress_opts d;
     memset(&d, 0, sizeof d);
     if (!o) o = &d;
+    bool icon_only;
+    float lw = o->label ? cui__text_width(ui, CUI_FONT_BODY, cui__fs(ui, ui->theme.text_sm), o->label, cui__display_len(o->label), true) + 8 : 0;
+    if (!cui__status_fits(ui, lw, false, o->width > 0 ? o->width : 64, &icon_only)) return;
     int i = cui__status_row(ui, 0);
     ui->nodes[i].gap = 8;
     cui__open(ui, i);
@@ -636,6 +955,153 @@ void cui_status_bar_progress_ex(cui_ctx *ui, float value, const cui_status_progr
     ui->nodes[bar].paint = cui__paint_status_progress;
     ui->nodes[bar].paint_data = p;
     cui__close(ui);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Title bar                                                                */
+/* ------------------------------------------------------------------------ */
+
+#define CUI__TITLE_BAR_H 40.0f
+#define CUI__WINDOW_BUTTON_W 46.0f   /* as wide as the system's own on Windows */
+#define CUI__TITLE_BARS (int)(sizeof ((cui__title_bar_list *)0)->bars / sizeof (cui_id))
+
+typedef struct { cui_window_frame frame; bool buttons, dim; } cui__title_bar_build;
+typedef struct { cui_window_button kind; cui_color c; } cui__window_glyph;
+
+/* A whole number of device pixels, so the glyph's lines stay sharp. */
+static float cui__window_glyph_snap(const cui_ctx *ui, float v) { return roundf(v * ui->scale) / ui->scale; }
+
+/* The outline of a square with sides s and lines t thick. */
+static void cui__window_glyph_square(cui_ctx *ui, float x, float y, float s, float t, cui_color c) {
+    cui_draw_rect(ui, (cui_rect){ x, y, s, t }, CUI_CORNERS(0), c);
+    cui_draw_rect(ui, (cui_rect){ x, y + s - t, s, t }, CUI_CORNERS(0), c);
+    cui_draw_rect(ui, (cui_rect){ x, y, t, s }, CUI_CORNERS(0), c);
+    cui_draw_rect(ui, (cui_rect){ x + s - t, y, t, s }, CUI_CORNERS(0), c);
+}
+
+/* The 10 point line glyphs of the window buttons: a dash, a square, two squares and a cross. */
+static void cui__paint_window_glyph(cui_ctx *ui, cui_node *n, void *data) {
+    const cui__window_glyph *g = data;
+    float t = fmaxf(1.0f, floorf(ui->scale)) / ui->scale, s = cui__window_glyph_snap(ui, 10);
+    float x = cui__window_glyph_snap(ui, n->rect.x + (n->rect.w - s) * 0.5f);
+    float y = cui__window_glyph_snap(ui, n->rect.y + (n->rect.h - s) * 0.5f);
+    float d = cui__window_glyph_snap(ui, 2);   /* restore: the square behind shows along the top and the right */
+    switch (g->kind) {
+    case CUI_WINDOW_BUTTON_MINIMIZE:
+        cui_draw_rect(ui, (cui_rect){ x, cui__window_glyph_snap(ui, y + s * 0.5f), s, t }, CUI_CORNERS(0), g->c);
+        break;
+    case CUI_WINDOW_BUTTON_MAXIMIZE:
+        cui__window_glyph_square(ui, x, y, s, t, g->c);
+        break;
+    case CUI_WINDOW_BUTTON_RESTORE:
+        cui_draw_rect(ui, (cui_rect){ x + d, y, s - d, t }, CUI_CORNERS(0), g->c);
+        cui_draw_rect(ui, (cui_rect){ x + s - t, y, t, s - d }, CUI_CORNERS(0), g->c);
+        cui__window_glyph_square(ui, x, y + d, s - d, t, g->c);
+        break;
+    case CUI_WINDOW_BUTTON_CLOSE:
+        cui_draw_line(ui, (cui_vec2){ x, y }, (cui_vec2){ x + s, y + s }, t, g->c);
+        cui_draw_line(ui, (cui_vec2){ x + s, y }, (cui_vec2){ x, y + s }, t, g->c);
+        break;
+    }
+}
+
+/* One window button: as high as the bar, no focus stop, and a click leaves the focus where it
+ * was, as on the system's title bar; close turns red under the pointer. Returns true when
+ * clicked. */
+static bool cui__window_button(cui_ctx *ui, const char *id_str, cui_window_button kind, bool dim) {
+    cui_id id = cui_make_id(ui, id_str);
+    cui_interact r = cui__interact(ui, id, CUI_IF_KEEP_FOCUS);
+    float *hover = cui_state(ui, id, sizeof *hover);
+    cui__tween(ui, hover, r.hovered || r.pressed ? 1.0f : 0.0f, CUI__T_HOVER);
+    bool close = kind == CUI_WINDOW_BUTTON_CLOSE;
+    cui_color fg = dim ? CUI_C(ui, TEXT_MUTED) : CUI_C(ui, FOREGROUND);
+    int i = cui__node_new(ui, id);
+    cui_node *n = &ui->nodes[i];
+    n->w = CUI_PX(CUI__WINDOW_BUTTON_W);
+    n->h = CUI_PX(CUI__TITLE_BAR_H);
+    if (close) n->bg = cui_alpha(CUI_C(ui, DANGER), r.pressed ? 0.8f * *hover : *hover);
+    else n->bg = cui_alpha(r.pressed ? CUI_C(ui, ACTIVE) : CUI_C(ui, HOVER), *hover);
+    cui__window_glyph *g = CUI_PAINT_DATA(ui, cui__window_glyph);
+    g->kind = kind;
+    g->c = close ? cui_mix(fg, cui__on_danger(ui), *hover) : fg;
+    n->paint = cui__paint_window_glyph;
+    n->paint_data = g;
+    cui__mark_interactive(ui, i, 0);
+    ui->last_id = id;
+    ui->last_node = i;
+    return r.clicked;
+}
+
+/* Adds a segment to the frame's list that cui_title_bar_hit_test reads. The first segment of a
+ * frame starts the list and keeps the last frame's, which the hit test reads until this one is
+ * whole. */
+static void cui__title_bar_segment(cui_ctx *ui, cui_id id) {
+    cui__title_bar_list *now = &ui->title_bar.now;
+    if (now->frame != ui->frame) {
+        ui->title_bar.before = *now;
+        memset(now, 0, sizeof *now);
+        now->frame = ui->frame;
+    }
+    if (now->count < CUI__TITLE_BARS) now->bars[now->count++] = id;
+}
+
+void cui_title_bar_begin(cui_ctx *ui, const char *id_str, const cui_title_bar_opts *o) {
+    cui_title_bar_opts d;
+    memset(&d, 0, sizeof d);
+    if (!o) o = &d;
+    cui__title_bar_build *b = cui__frame_alloc(ui, sizeof *b);
+    memset(b, 0, sizeof *b);
+    bool custom = ui->platform.window_frame && ui->platform.window_frame(ui->platform.user, &b->frame);
+    b->buttons = custom && !o->no_window_buttons;
+    b->dim = custom && !ui->window_focused;
+    ui->building.title_bar = b;
+
+    cui_id id = cui_make_id(ui, id_str);
+    cui__title_bar_segment(ui, id);
+    int bar = cui__bar_row(ui, id, 0, 0, !o->no_border, false);
+    ui->nodes[bar].h = CUI_PX(CUI__TITLE_BAR_H);
+    ui->nodes[bar].gap = 0;
+    cui__open(ui, bar);
+    cui_push_id(ui, id_str);
+
+    /* the app's part, which the window buttons follow: when the bar is narrow it shrinks below its
+     * content and clips it, so the window buttons stay in the window */
+    int row = cui__node_new(ui, 0);
+    cui_node *n = &ui->nodes[row];
+    n->dir = CUI_ROW;
+    n->align = CUI_ALIGN_CENTER;
+    n->gap = 6;
+    n->pad[1] = n->pad[3] = 8;
+    n->w = CUI_FILL;
+    n->self_align = CUI_ALIGN_STRETCH;
+    n->flags |= CUI_NF_CLIP | CUI_NF_ADAPTIVE;   /* min_w 0: no minimum of its own */
+    cui__open(ui, row);
+    if (o->icon) cui__icon_node(ui, o->icon, 16, b->dim ? CUI_C(ui, TEXT_MUTED) : CUI_C(ui, ACCENT));
+    if (o->title) {
+        int t = cui__text_node(ui, o->title, cui__display_len(o->title), CUI_FONT_MEDIUM, cui__fs(ui, ui->theme.text_sm),
+                               b->dim ? CUI_C(ui, TEXT_MUTED) : CUI_C(ui, FOREGROUND), false);
+        ui->nodes[t].line_height = 1.3f;
+        cui_gap(ui, 6);
+    }
+}
+
+void cui_title_bar_end(cui_ctx *ui) {
+    cui__title_bar_build *b = ui->building.title_bar;
+    cui__close(ui);   /* the app's part */
+    if (b && b->buttons) {
+        int clicked = -1;   /* a cui_window_button */
+        if (cui__window_button(ui, "#minimize", CUI_WINDOW_BUTTON_MINIMIZE, b->dim)) clicked = CUI_WINDOW_BUTTON_MINIMIZE;
+        if (b->frame.resizable) {
+            cui_window_button kind = b->frame.maximized ? CUI_WINDOW_BUTTON_RESTORE : CUI_WINDOW_BUTTON_MAXIMIZE;
+            if (cui__window_button(ui, "#maximize", kind, b->dim)) clicked = (int)kind;
+            ui->title_bar.now.maximize = ui->last_id;
+        }
+        if (cui__window_button(ui, "#close", CUI_WINDOW_BUTTON_CLOSE, b->dim)) clicked = CUI_WINDOW_BUTTON_CLOSE;
+        if (clicked >= 0 && ui->platform.window_button) ui->platform.window_button(ui->platform.user, (cui_window_button)clicked);
+    }
+    cui_pop_id(ui);
+    cui__close(ui);
+    ui->building.title_bar = NULL;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -675,12 +1141,293 @@ static void cui__paint_folder(cui_ctx *ui, cui_node *n, void *data) {
     cui_pop_clip(ui);
 }
 
-typedef struct { cui_color c; float alpha; } cui__dot_paint;
+typedef struct { cui_color c; float alpha; } cui__dirty_dot_paint;
 static void cui__paint_dirty_dot(cui_ctx *ui, cui_node *n, void *data) {
-    cui__dot_paint *p = data;
+    cui__dirty_dot_paint *p = data;
     if (p->alpha <= 0.01f) return;
     cui_vec2 ctr = { n->rect.x + n->rect.w * 0.5f, n->rect.y + n->rect.h * 0.5f };
     cui_draw_circle(ui, ctr, 4.0f, cui_alpha(p->c, p->alpha));
+}
+
+/* one frame of the tab strip: what its phases share */
+typedef struct {
+    cui_ctx *ui;
+    const cui_doc_tabs_opts *o;
+    cui_doc_tabs_result *res;
+    cui_id id, sid;                     /* the strip, its scroll area */
+    cui__dtabs_state *st;
+    const cui_doc_tab *tabs; int count;
+    int *selected;                      /* the app's selection, drawn this frame */
+    int sel;                            /* the selection after this frame's input */
+    cui_id *tid;                        /* each tab's id */
+    float *left, *wid;                  /* each tab's x and width, last frame */
+    bool have;                          /* every tab has last frame's geometry */
+    int pose_from, pose_to;             /* a drag in progress: the tab, where it would land */
+    float pose_x;                       /* and the dragged tab's x */
+} cui__dtf;
+
+/* identities and last frame's geometry */
+static void cui__dtf_geometry(cui__dtf *f) {
+    cui_ctx *ui = f->ui;
+    int count = f->count;
+    size_t nn = (size_t)(count > 0 ? count : 1);
+    f->tid = cui__frame_alloc(ui, sizeof(cui_id) * nn);
+    f->left = cui__frame_alloc(ui, sizeof(float) * nn); f->wid = cui__frame_alloc(ui, sizeof(float) * nn);
+    f->have = count > 0;
+    for (int k = 0; k < count; k++) {
+        const char *t = f->tabs[k].title;
+        f->tid[k] = t && t[0] ? cui_make_id(ui, t) : cui__hash(&k, sizeof k, f->id ^ 0xD7Bu);
+        if (!cui__has_prev_rect(ui, f->tid[k])) { f->have = false; f->left[k] = f->wid[k] = 0; continue; }
+        cui_rect r = cui__prev_rect(ui, f->tid[k]);
+        f->left[k] = r.x; f->wid[k] = r.w;
+    }
+}
+
+/* window wide shortcuts (opt in): Ctrl+Tab and Ctrl+PageDown, Ctrl+Shift+Tab and
+ * Ctrl+PageUp, Ctrl+W closes */
+static void cui__dtf_shortcuts(cui__dtf *f) {
+    cui_ctx *ui = f->ui;
+    int count = f->count, cur = *f->selected;
+    bool valid = cur >= 0 && cur < count;
+    if (cui_shortcut(ui, CUI_MOD_CTRL, CUI_KEY_TAB) || cui_shortcut(ui, CUI_MOD_CTRL, CUI_KEY_PAGE_DOWN)) {
+        f->sel = valid ? (f->sel + 1) % count : 0;
+        ui->kpressed[CUI_KEY_TAB] = ui->kpressed[CUI_KEY_PAGE_DOWN] = 0;
+    }
+    if (cui_shortcut(ui, CUI_MOD_CTRL | CUI_MOD_SHIFT, CUI_KEY_TAB) || cui_shortcut(ui, CUI_MOD_CTRL, CUI_KEY_PAGE_UP)) {
+        f->sel = valid ? (f->sel + count - 1) % count : count - 1;
+        ui->kpressed[CUI_KEY_TAB] = ui->kpressed[CUI_KEY_PAGE_UP] = 0;
+    }
+    if (!f->o->no_close && valid && cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_W)) { f->res->close = cur; ui->kpressed[CUI_KEY_W] = 0; }
+    if (f->sel != cur && valid && ui->focus == f->tid[cur]) ui->focus = f->tid[f->sel];   /* focus follows when it was on the strip */
+}
+
+/* after a drop or a move: the moved tab glides from where it was, from `from_x` */
+static void cui__dtf_glide_moved(cui__dtf *f, int from, int to, float from_x) {
+    float new_x = to > from ? f->left[to] + f->wid[to] - f->wid[from] : f->left[to];
+    f->st->dropped = f->tid[from];
+    f->st->drop_off = from_x - new_x;
+    f->st->seq++;
+    f->st->seq_frame = f->ui->frame + 1;
+}
+
+/* keys on the focused tab (only the selected tab is in the Tab order): arrows, Home and End
+ * select, Shift+arrows move the tab, Delete closes it */
+static void cui__dtf_keys(cui__dtf *f) {
+    cui_ctx *ui = f->ui;
+    int sel = f->sel, count = f->count;
+    int m = ui->mods & (CUI_MOD_CTRL | CUI_MOD_ALT | CUI_MOD_SUPER | CUI_MOD_SHIFT);
+    int to = -1;
+    bool move = false;
+    if (cui_key_pressed(ui, CUI_KEY_LEFT) && sel > 0) { to = sel - 1; move = m == CUI_MOD_SHIFT; }
+    if (cui_key_pressed(ui, CUI_KEY_RIGHT) && sel < count - 1) { to = sel + 1; move = m == CUI_MOD_SHIFT; }
+    if (cui_key_pressed(ui, CUI_KEY_HOME) && !m) to = 0;
+    if (cui_key_pressed(ui, CUI_KEY_END) && !m) to = count - 1;
+    if (to >= 0 && (m == 0 || move) && to != sel) {
+        if (move && !f->o->no_reorder) {
+            /* selection follows below; the moved tab glides from its old slot */
+            f->res->move_from = sel; f->res->move_to = to;
+            if (f->have) cui__dtf_glide_moved(f, sel, to, f->left[sel]);
+        } else if (!move) {
+            ui->focus = f->tid[to];
+            f->sel = to;
+        }
+        ui->focus_visible = true;
+    }
+    if (cui_key_pressed(ui, CUI_KEY_DELETE) && !f->o->no_close && !m) { f->res->close = f->sel; ui->focus_visible = true; }
+    ui->kpressed[CUI_KEY_LEFT] = ui->kpressed[CUI_KEY_RIGHT] = ui->kpressed[CUI_KEY_HOME] = ui->kpressed[CUI_KEY_END] = 0;
+}
+
+/* dragging a tab: the pattern of the reorderable list, along x */
+static void cui__dtf_drag(cui__dtf *f) {
+    cui_ctx *ui = f->ui;
+    cui__dtabs_state *st = f->st;
+    int count = f->count;
+    const float *left = f->left, *wid = f->wid;
+    if (st->pending && ui->mdown[0] && fabsf(ui->mx - st->press_x) > 4 && f->have && st->press_pos < count) {
+        st->pending = false;
+        st->from = st->to = st->press_pos;
+        st->grab = st->press_x - left[st->from];
+    }
+    if (!ui->mdown[0]) st->pending = false;
+    if (st->from >= 0 && f->have) {
+        int from = st->from;
+        float lo = left[0], hi = left[count - 1] + wid[count - 1] - wid[from];
+        float x0 = cui__clampf(ui->mx - st->grab, lo, CUI_MAX(lo, hi));
+        /* tabs differ in width, so the leading edge decides: a tab is passed
+         * once the dragged tab's edge crosses its middle */
+        int to = from;
+        for (int k = from + 1; k < count; k++) if (x0 + wid[from] > left[k] + wid[k] * 0.5f) to = k;
+        for (int k = from - 1; k >= 0; k--) if (x0 < left[k] + wid[k] * 0.5f) to = k;
+        st->to = to;
+        /* near an edge of a strip that scrolls, keep scrolling */
+        cui_rect vr = cui__prev_rect(ui, f->sid);
+        cui_scroll_state *ss = cui_state(ui, f->sid, sizeof *ss);
+        if (vr.w > 0 && ss->content_w > ss->view_w + 0.5f) {
+            float edge = 28, speed = 520 * ui->dt;
+            if (ui->mx < vr.x + edge) { ss->tx -= speed; ui->animating = true; }
+            if (ui->mx > vr.x + vr.w - edge) { ss->tx += speed; ui->animating = true; }
+        }
+        f->pose_from = from; f->pose_to = to; f->pose_x = x0;
+        if (!ui->mdown[0]) {   /* the drop */
+            cui__dtab_state *ds = cui_state(ui, f->tid[from] ^ 0x1u, sizeof *ds);
+            if (to != from) {
+                f->res->move_from = from; f->res->move_to = to;
+                cui__dtf_glide_moved(f, from, to, x0);
+            } else {
+                ds->x.x = x0 - left[from]; ds->x.v = 0;   /* glides back to its slot */
+                f->pose_from = f->pose_to = -1;
+            }
+            st->from = -1;
+        }
+    }
+    if (st->from >= 0 && !ui->mdown[0]) st->from = -1;
+    if (st->from >= 0) ui->active = f->id;   /* keep the pointer while dragging */
+}
+
+/* the strip scrolls sideways: a newly selected tab comes into view, a plain wheel scrolls */
+static void cui__dtf_scroll_strip(cui__dtf *f, cui_scroll_state *ss) {
+    cui_ctx *ui = f->ui;
+    cui__dtabs_state *st = f->st;
+    int shown_sel = f->sel;
+    if (shown_sel >= 0 && shown_sel < f->count && st->last_sel != shown_sel + 1 && ss->content_w > ss->view_w + 0.5f && f->have) {
+        cui_rect vr = cui__prev_rect(ui, f->sid);
+        if (vr.w > 0) {
+            float margin = 24;
+            if (f->left[shown_sel] < vr.x) ss->tx -= vr.x - f->left[shown_sel] + margin;
+            else if (f->left[shown_sel] + f->wid[shown_sel] > vr.x + vr.w) ss->tx += f->left[shown_sel] + f->wid[shown_sel] - (vr.x + vr.w) + margin;
+        }
+    }
+    if (shown_sel >= 0) st->last_sel = shown_sel + 1;
+    if (ui->scroll_dy != 0 && ui->scroll_dx == 0 && ss->content_w > ss->view_w + 0.5f) {
+        cui_rect vr = cui__prev_rect(ui, f->sid);
+        if (vr.w > 0 && cui__rect_contains(vr, ui->mx, ui->my)) {
+            ss->tx -= ui->scroll_dy * 44;
+            ss->last_activity = ui->time;
+            ui->scroll_dy = 0;
+        }
+    }
+}
+
+/* where tab k slides: after a drop every tab re-seats once; while dragging, the tabs between
+ * the dragged tab's slot and where it would land make room */
+static void cui__dtf_tab_motion(cui__dtf *f, cui__dtab_state *ts, int k) {
+    cui_ctx *ui = f->ui;
+    cui__dtabs_state *st = f->st;
+    if (ts->seq != st->seq && ui->frame >= st->seq_frame) {   /* after a drop: every tab is already in its new slot */
+        ts->x.x = f->tid[k] == st->dropped ? st->drop_off : 0;
+        ts->x.v = 0;
+        ts->seq = st->seq;
+    }
+    bool dragged = f->pose_from == k;
+    float target = 0;
+    if (f->pose_from >= 0 && !dragged) {
+        float shift = f->wid[f->pose_from] + CUI__DTAB_GAP;
+        if (f->pose_from < f->pose_to && k > f->pose_from && k <= f->pose_to) target = -shift;
+        if (f->pose_from > f->pose_to && k >= f->pose_to && k < f->pose_from) target = shift;
+    }
+    if (dragged) { ts->x.x = f->pose_x - f->left[k]; ts->x.v = 0; }
+    else cui__spring(ui, &ts->x, target, CUI_SPRING_SMOOTH);
+}
+
+/* the close button's slot: an x that shows on hover, focus or the selected tab, and in its
+ * place a dot for unsaved changes */
+static void cui__dtf_build_close(cui_ctx *ui, const cui_doc_tab *tb, const cui__dtab_state *ts, cui_id cid, cui_interact sr) {
+    int slot = cui__node_new(ui, cid);
+    cui_node *s = &ui->nodes[slot];
+    s->dir = CUI_STACK; s->align = CUI_ALIGN_CENTER; s->justify = CUI_JUSTIFY_CENTER;
+    s->w = CUI_PX(20); s->h = CUI_PX(20);
+    s->radius = CUI_CORNERS(CUI__R_SMALL);
+    s->bg = sr.pressed ? CUI_C(ui, ACTIVE) : cui_alpha(CUI_C(ui, HOVER), ts->slot_hover * 1.6f);
+    s->self_align = CUI_ALIGN_CENTER;
+    cui__mark_interactive(ui, slot, 0);
+    if (sr.hovered) cui__set_cursor(ui, CUI_CURSOR_HAND);
+    cui__open(ui, slot);
+    cui__icon_node(ui, CUI_ICON_X, 14, cui_mix(CUI_C(ui, TEXT_SECONDARY), CUI_C(ui, FOREGROUND), ts->slot_hover));
+    ui->nodes[ui->node_count - 1].opacity = CUI_MAX(0.001f, ts->xshow);
+    int dot = cui__leaf(ui, 0, CUI_PX(20), CUI_PX(20));
+    cui__dirty_dot_paint *dp = CUI_PAINT_DATA(ui, cui__dirty_dot_paint);
+    dp->c = CUI_C(ui, TEXT_SECONDARY);
+    dp->alpha = tb->dirty ? 1.0f - ts->xshow : 0.0f;
+    ui->nodes[dot].paint = cui__paint_dirty_dot;
+    ui->nodes[dot].paint_data = dp;
+    cui__close(ui);
+}
+
+/* tab k: input (select, start a drag, close with the middle button or the x), motion, nodes */
+static void cui__dtf_build_tab(cui__dtf *f, int k, int vis_sel, float rad, float fs) {
+    cui_ctx *ui = f->ui;
+    const cui_doc_tabs_opts *o = f->o;
+    cui__dtabs_state *st = f->st;
+    const cui_doc_tab *tb = &f->tabs[k];
+    cui_id tid = f->tid[k];
+    bool active = k == vis_sel;
+    cui_id cid = tid ^ 0xC105Eu;
+    cui_interact sr;
+    memset(&sr, 0, sizeof sr);
+    if (!o->no_close) sr = cui__interact(ui, cid, CUI_IF_KEEP_FOCUS);
+    cui_interact tr = cui__interact(ui, tid, active ? CUI_IF_FOCUSABLE : CUI_IF_KEEP_FOCUS);
+    if (tr.hovered && ui->mpressed[CUI_MOUSE_LEFT]) {
+        if (f->sel != k) { f->sel = k; ui->focus = tid; ui->focus_visible = false; }
+        if (!o->no_reorder) { st->pending = true; st->press_x = ui->mx; st->press_pos = k; }
+    }
+    if (!o->no_close && (ui->hot == tid || ui->hot == cid) && ui->mpressed[CUI_MOUSE_MIDDLE] && st->from < 0) f->res->close = k;
+    if (sr.clicked) f->res->close = k;
+
+    cui__dtab_state *ts = cui_state(ui, tid ^ 0x1u, sizeof *ts);
+    cui__dtf_tab_motion(f, ts, k);
+    bool dragged = f->pose_from == k;
+    bool hov = (tr.hovered || sr.hovered) && f->pose_from < 0;
+    bool want_x = !o->no_close && (hov || tr.focus_visible || (active && !tb->dirty));
+    cui__tween(ui, &ts->hover, hov ? 1.0f : 0.0f, CUI__T_HOVER);
+    cui__tween(ui, &ts->slot_hover, sr.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
+    cui__tween(ui, &ts->xshow, want_x ? 1.0f : 0.0f, CUI__T_HOVER);
+    cui__tween(ui, &ts->focus, tr.focus_visible ? 1.0f : 0.0f, CUI__T_FOCUS);
+
+    int i = cui__node_new(ui, tid);
+    cui_node *n = &ui->nodes[i];
+    n->dir = CUI_ROW; n->align = CUI_ALIGN_CENTER; n->gap = 8;
+    n->h = CUI_PX(CUI__DTAB_H);
+    n->pad[3] = 12;
+    n->pad[1] = o->no_close ? 12 : 6;
+    n->radius.tl = n->radius.tr = rad;
+    n->self_align = CUI_ALIGN_END;
+    n->tx = ts->x.x;
+    if (active || dragged) {
+        cui__folder_paint *fp = CUI_PAINT_DATA(ui, cui__folder_paint);
+        fp->bg = active ? CUI_C(ui, SURFACE) : CUI_C(ui, SURFACE_RAISED);
+        fp->border = CUI_C(ui, BORDER);
+        fp->r = rad;
+        fp->full = dragged;
+        n->paint = cui__paint_folder;
+        n->paint_data = fp;
+    } else {
+        n->bg = cui_alpha(CUI_C(ui, HOVER), ts->hover);
+    }
+    if (dragged) {
+        n->elevation = CUI_ELEVATION_FLOATING;
+        n->elevation_alpha = st->lift.x;
+        n->radius.br = n->radius.bl = rad;
+        n->flags |= CUI_NF_ON_TOP;
+    }
+    cui__mark_interactive(ui, i, active ? CUI_IF_FOCUSABLE : 0);
+    if (tr.hovered || dragged) cui__set_cursor(ui, dragged ? CUI_CURSOR_MOVE : CUI_CURSOR_HAND);
+    cui__open(ui, i);
+    cui_color fg = active ? CUI_C(ui, FOREGROUND) : cui_mix(CUI_C(ui, TEXT_SECONDARY), CUI_C(ui, FOREGROUND), ts->hover * 0.7f);
+    if (tb->icon) cui__icon_node(ui, tb->icon, 14, active ? CUI_C(ui, FOREGROUND) : CUI_C(ui, TEXT_SECONDARY));
+    const char *title = tb->title ? tb->title : "";
+    int t = cui__text_node(ui, title, cui__display_len(title), CUI_FONT_BODY, fs, fg, false);
+    ui->nodes[t].line_height = 1.3f;
+    ui->nodes[t].max_w = 200;
+    if (!o->no_close) cui__dtf_build_close(ui, tb, ts, cid, sr);
+    cui__close(ui);
+    cui__focus_ring(ui, i, ts->focus);
+    if (!o->no_close) {
+        ui->last_id = cid;
+        cui_tooltip(ui, o->shortcuts && active ? (CUI_MOD_PRIMARY == CUI_MOD_SUPER ? "Close  \xc2\xb7  Cmd W" : "Close  \xc2\xb7  Ctrl W") : "Close");
+    }
+    ui->last_id = tid;
+    ui->last_node = i;
+    if (tb->tooltip && st->from < 0) cui_tooltip(ui, tb->tooltip);
 }
 
 cui_doc_tabs_result cui_doc_tabs_ex(cui_ctx *ui, const char *id_str, const cui_doc_tab *tabs, int count, int *selected, const cui_doc_tabs_opts *o) {
@@ -692,281 +1439,61 @@ cui_doc_tabs_result cui_doc_tabs_ex(cui_ctx *ui, const char *id_str, const cui_d
     int sel_local = 0;
     if (!selected) selected = &sel_local;
     if (!tabs || count < 0) count = 0;
-    cui_id id = cui_make_id(ui, id_str);
-    cui__dtabs_state *st = cui_state(ui, id, sizeof *st);
+    cui__dtf f;
+    memset(&f, 0, sizeof f);
+    f.ui = ui; f.o = o; f.res = &res; f.tabs = tabs; f.count = count; f.selected = selected;
+    f.id = cui_make_id(ui, id_str);
+    f.sid = f.id ^ 0xD0C7u;
+    cui__dtabs_state *st = f.st = cui_state(ui, f.id, sizeof *st);
     if (!st->init) { st->from = -1; st->init = true; }
     if (st->from >= count) { st->from = -1; st->pending = false; }
     if (st->press_pos >= count) st->pending = false;
     cui_push_id(ui, id_str);
+    cui__dtf_geometry(&f);
+    f.sel = *selected;
 
-    /* identities and last frame's geometry */
-    size_t nn = (size_t)(count > 0 ? count : 1);
-    cui_id *tid = cui__frame_alloc(ui, sizeof(cui_id) * nn);
-    float *left = cui__frame_alloc(ui, sizeof(float) * nn), *wid = cui__frame_alloc(ui, sizeof(float) * nn);
-    bool have = count > 0;
-    for (int k = 0; k < count; k++) {
-        const char *t = tabs[k].title;
-        tid[k] = t && t[0] ? cui_make_id(ui, t) : cui__hash(&k, sizeof k, id ^ 0xD7Bu);
-        if (!cui__has_prev_rect(ui, tid[k])) { have = false; left[k] = wid[k] = 0; continue; }
-        cui_rect r = cui__prev_rect(ui, tid[k]);
-        left[k] = r.x; wid[k] = r.w;
-    }
-    int sel = *selected;
-    bool valid = sel >= 0 && sel < count;
-
-    /* window wide shortcuts (opt in) */
-    if (o->shortcuts && count > 0) {
-        if (cui_shortcut(ui, CUI_MOD_CTRL, CUI_KEY_TAB) || cui_shortcut(ui, CUI_MOD_CTRL, CUI_KEY_PAGE_DOWN)) {
-            sel = valid ? (sel + 1) % count : 0;
-            ui->kpressed[CUI_KEY_TAB] = ui->kpressed[CUI_KEY_PAGE_DOWN] = 0;
-        }
-        if (cui_shortcut(ui, CUI_MOD_CTRL | CUI_MOD_SHIFT, CUI_KEY_TAB) || cui_shortcut(ui, CUI_MOD_CTRL, CUI_KEY_PAGE_UP)) {
-            sel = valid ? (sel + count - 1) % count : count - 1;
-            ui->kpressed[CUI_KEY_TAB] = ui->kpressed[CUI_KEY_PAGE_UP] = 0;
-        }
-        if (!o->no_close && valid && cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_W)) { res.close = *selected; ui->kpressed[CUI_KEY_W] = 0; }
-        if (sel != *selected && valid && ui->focus == tid[*selected]) ui->focus = tid[sel];   /* focus follows when it was on the strip */
-    }
-
-    /* keys on the focused tab (only the selected tab is in the Tab order) */
-    valid = *selected >= 0 && *selected < count;
-    if (valid && sel == *selected && ui->focus == tid[sel] && !cui__keys_covered(ui)) {
-        int m = ui->mods & (CUI_MOD_CTRL | CUI_MOD_ALT | CUI_MOD_SUPER | CUI_MOD_SHIFT);
-        int to = -1;
-        bool move = false;
-        if (cui_key_pressed(ui, CUI_KEY_LEFT) && sel > 0) { to = sel - 1; move = m == CUI_MOD_SHIFT; }
-        if (cui_key_pressed(ui, CUI_KEY_RIGHT) && sel < count - 1) { to = sel + 1; move = m == CUI_MOD_SHIFT; }
-        if (cui_key_pressed(ui, CUI_KEY_HOME) && !m) to = 0;
-        if (cui_key_pressed(ui, CUI_KEY_END) && !m) to = count - 1;
-        if (to >= 0 && (m == 0 || move) && to != sel) {
-            if (move && !o->no_reorder) {
-                /* selection follows below; the moved tab glides from its old slot */
-                res.move_from = sel; res.move_to = to;
-                if (have) {
-                    float new_x = to > sel ? left[to] + wid[to] - wid[sel] : left[to];
-                    st->dropped = tid[sel];
-                    st->drop_off = left[sel] - new_x;
-                    st->seq++;
-                    st->seq_frame = ui->frame + 1;
-                }
-            } else if (!move) {
-                ui->focus = tid[to];
-                sel = to;
-            }
-            ui->focus_visible = true;
-        }
-        if (cui_key_pressed(ui, CUI_KEY_DELETE) && !o->no_close && !m) { res.close = sel; ui->focus_visible = true; }
-        ui->kpressed[CUI_KEY_LEFT] = ui->kpressed[CUI_KEY_RIGHT] = ui->kpressed[CUI_KEY_HOME] = ui->kpressed[CUI_KEY_END] = 0;
-    }
-
-    /* dragging: the pattern of the reorderable list, along x */
-    int pose_from = -1, pose_to = -1;
-    float pose_x = 0;
-    if (!o->no_reorder) {
-        if (st->pending && ui->mdown[0] && fabsf(ui->mx - st->press_x) > 4 && have && st->press_pos < count) {
-            st->pending = false;
-            st->from = st->to = st->press_pos;
-            st->grab = st->press_x - left[st->from];
-        }
-        if (!ui->mdown[0]) st->pending = false;
-        if (st->from >= 0 && have) {
-            int from = st->from;
-            float lo = left[0], hi = left[count - 1] + wid[count - 1] - wid[from];
-            float x0 = cui__clampf(ui->mx - st->grab, lo, CUI_MAX(lo, hi));
-            /* tabs differ in width, so the leading edge decides: a tab is passed
-             * once the dragged tab's edge crosses its middle */
-            int to = from;
-            for (int k = from + 1; k < count; k++) if (x0 + wid[from] > left[k] + wid[k] * 0.5f) to = k;
-            for (int k = from - 1; k >= 0; k--) if (x0 < left[k] + wid[k] * 0.5f) to = k;
-            st->to = to;
-            /* near an edge of a strip that scrolls, keep scrolling */
-            cui_id sid = id ^ 0xD0C7u;
-            cui_rect vr = cui__prev_rect(ui, sid);
-            cui_scroll_state *ss = cui_state(ui, sid, sizeof *ss);
-            if (vr.w > 0 && ss->content_w > ss->view_w + 0.5f) {
-                float edge = 28, speed = 520 * ui->dt;
-                if (ui->mx < vr.x + edge) { ss->tx -= speed; ui->animating = true; }
-                if (ui->mx > vr.x + vr.w - edge) { ss->tx += speed; ui->animating = true; }
-            }
-            pose_from = from; pose_to = to; pose_x = x0;
-            if (!ui->mdown[0]) {
-                cui__dtab_state *ds = cui_state(ui, tid[from] ^ 0x1u, sizeof *ds);
-                if (to != from) {
-                    res.move_from = from; res.move_to = to;
-                    float new_x = to > from ? left[to] + wid[to] - wid[from] : left[to];
-                    st->dropped = tid[from];
-                    st->drop_off = x0 - new_x;
-                    st->seq++;
-                    st->seq_frame = ui->frame + 1;
-                } else {
-                    ds->x.x = x0 - left[from]; ds->x.v = 0;   /* glides back to its slot */
-                    pose_from = pose_to = -1;
-                }
-                st->from = -1;
-            }
-        }
-        if (st->from >= 0 && !ui->mdown[0]) st->from = -1;
-        if (st->from >= 0) ui->active = id;   /* keep the pointer while dragging */
-    }
+    /* input */
+    if (o->shortcuts && count > 0) cui__dtf_shortcuts(&f);
+    bool valid = *selected >= 0 && *selected < count;
+    if (valid && f.sel == *selected && ui->focus == f.tid[f.sel] && !cui__keys_covered(ui)) cui__dtf_keys(&f);
+    f.pose_from = f.pose_to = -1;
+    if (!o->no_reorder) cui__dtf_drag(&f);
     cui__spring(ui, &st->lift, st->from >= 0 ? 1.0f : 0.0f, CUI_SPRING_SNAPPY);
-
-    /* the strip scrolls sideways; a newly selected tab comes into view */
     int vis_sel = *selected;   /* this frame is drawn in the order the app gave us */
-    cui_id sid = id ^ 0xD0C7u;
-    cui_scroll_state *ss = cui_state(ui, sid, sizeof *ss);
-    int shown_sel = sel;
-    if (shown_sel >= 0 && shown_sel < count && st->last_sel != shown_sel + 1 && ss->content_w > ss->view_w + 0.5f && have) {
-        cui_rect vr = cui__prev_rect(ui, sid);
-        if (vr.w > 0) {
-            float margin = 24;
-            if (left[shown_sel] < vr.x) ss->tx -= vr.x - left[shown_sel] + margin;
-            else if (left[shown_sel] + wid[shown_sel] > vr.x + vr.w) ss->tx += left[shown_sel] + wid[shown_sel] - (vr.x + vr.w) + margin;
-        }
-    }
-    if (shown_sel >= 0) st->last_sel = shown_sel + 1;
-    /* a plain wheel scrolls the strip sideways */
-    if (ui->scroll_dy != 0 && ui->scroll_dx == 0 && ss->content_w > ss->view_w + 0.5f) {
-        cui_rect vr = cui__prev_rect(ui, sid);
-        if (vr.w > 0 && cui__rect_contains(vr, ui->mx, ui->my)) {
-            ss->tx -= ui->scroll_dy * 44;
-            ss->last_activity = ui->time;
-            ui->scroll_dy = 0;
-        }
-    }
+    cui_scroll_state *ss = cui_state(ui, f.sid, sizeof *ss);
+    cui__dtf_scroll_strip(&f, ss);
 
+    /* build */
     cui_box sb;
     memset(&sb, 0, sizeof sb);
     sb.width = CUI_FILL;
-    int col = cui__scroll_begin_ex(ui, sid, &sb, true);
+    int col = cui__scroll_begin_ex(ui, f.sid, &sb, true);
     cui_node *cn = &ui->nodes[col];
     cn->flags &= ~(uint32_t)CUI_NF_SCROLL_Y;
     cn->self_align = CUI_ALIGN_STRETCH;
     cui__bar_edge(ui, col, false);
     ss->fade = cui__backdrop(ui);   /* the strip has no fill of its own: fade into what it sits on */
-    int row = cui__node_new(ui, id ^ 0x5707u);
+    int row = cui__node_new(ui, f.id ^ 0x5707u);
     cui_node *rn = &ui->nodes[row];
     rn->dir = CUI_ROW; rn->align = CUI_ALIGN_END; rn->gap = CUI__DTAB_GAP;
     rn->pad[0] = 4; rn->pad[1] = rn->pad[3] = 6;
     cui__open(ui, row);
-
     float rad = CUI__R_ITEM(ui);
     float fs = cui__fs(ui, ui->theme.text_body);
-    for (int k = 0; k < count; k++) {
-        const cui_doc_tab *tb = &tabs[k];
-        bool active = k == vis_sel;
-        cui_id cid = tid[k] ^ 0xC105Eu;
-        cui_interact sr;
-        memset(&sr, 0, sizeof sr);
-        if (!o->no_close) sr = cui__interact(ui, cid, CUI_IF_KEEP_FOCUS);
-        cui_interact tr = cui__interact(ui, tid[k], active ? CUI_IF_FOCUSABLE : CUI_IF_KEEP_FOCUS);
-        if (tr.hovered && ui->mpressed[CUI_MOUSE_LEFT]) {
-            if (sel != k) { sel = k; ui->focus = tid[k]; ui->focus_visible = false; }
-            if (!o->no_reorder) { st->pending = true; st->press_x = ui->mx; st->press_pos = k; }
-        }
-        if (!o->no_close && (ui->hot == tid[k] || ui->hot == cid) && ui->mpressed[CUI_MOUSE_MIDDLE] && st->from < 0) res.close = k;
-        if (sr.clicked) res.close = k;
-
-        cui__dtab_state *ts = cui_state(ui, tid[k] ^ 0x1u, sizeof *ts);
-        if (ts->seq != st->seq && ui->frame >= st->seq_frame) {   /* after a drop: every tab is already in its new slot */
-            ts->x.x = tid[k] == st->dropped ? st->drop_off : 0;
-            ts->x.v = 0;
-            ts->seq = st->seq;
-        }
-        bool dragged = pose_from == k;
-        float target = 0;
-        if (pose_from >= 0 && !dragged) {
-            float shift = wid[pose_from] + CUI__DTAB_GAP;
-            if (pose_from < pose_to && k > pose_from && k <= pose_to) target = -shift;
-            if (pose_from > pose_to && k >= pose_to && k < pose_from) target = shift;
-        }
-        if (dragged) { ts->x.x = pose_x - left[k]; ts->x.v = 0; }
-        else cui__spring(ui, &ts->x, target, CUI_SPRING_SMOOTH);
-
-        bool hov = (tr.hovered || sr.hovered) && pose_from < 0;
-        bool want_x = !o->no_close && (hov || tr.focus_visible || (active && !tb->dirty));
-        cui__tween(ui, &ts->hover, hov ? 1.0f : 0.0f, CUI__T_HOVER);
-        cui__tween(ui, &ts->slot_hover, sr.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
-        cui__tween(ui, &ts->xshow, want_x ? 1.0f : 0.0f, CUI__T_HOVER);
-        cui__tween(ui, &ts->focus, tr.focus_visible ? 1.0f : 0.0f, CUI__T_FOCUS);
-
-        int i = cui__node_new(ui, tid[k]);
-        cui_node *n = &ui->nodes[i];
-        n->dir = CUI_ROW; n->align = CUI_ALIGN_CENTER; n->gap = 8;
-        n->h = CUI_PX(CUI__DTAB_H);
-        n->pad[3] = 12;
-        n->pad[1] = o->no_close ? 12 : 6;
-        n->radius.tl = n->radius.tr = rad;
-        n->self_align = CUI_ALIGN_END;
-        n->tx = ts->x.x;
-        if (active || dragged) {
-            cui__folder_paint *fp = CUI_PAINT_DATA(ui, cui__folder_paint);
-            fp->bg = active ? CUI_C(ui, SURFACE) : CUI_C(ui, SURFACE_RAISED);
-            fp->border = CUI_C(ui, BORDER);
-            fp->r = rad;
-            fp->full = dragged;
-            n->paint = cui__paint_folder;
-            n->paint_data = fp;
-        } else {
-            n->bg = cui_alpha(CUI_C(ui, HOVER), ts->hover);
-        }
-        if (dragged) {
-            n->elevation = CUI_ELEVATION_FLOATING;
-            n->elevation_alpha = st->lift.x;
-            n->radius.br = n->radius.bl = rad;
-            n->flags |= CUI_NF_ON_TOP;
-        }
-        cui__mark_interactive(ui, i, active ? CUI_IF_FOCUSABLE : 0);
-        if (tr.hovered || dragged) cui__set_cursor(ui, dragged ? CUI_CURSOR_MOVE : CUI_CURSOR_HAND);
-        cui__open(ui, i);
-        cui_color fg = active ? CUI_C(ui, FOREGROUND) : cui_mix(CUI_C(ui, TEXT_SECONDARY), CUI_C(ui, FOREGROUND), ts->hover * 0.7f);
-        if (tb->icon) cui__icon_node(ui, tb->icon, 14, active ? CUI_C(ui, FOREGROUND) : CUI_C(ui, TEXT_SECONDARY));
-        const char *title = tb->title ? tb->title : "";
-        int t = cui__text_node(ui, title, cui__display_len(title), CUI_FONT_BODY, fs, fg, false);
-        ui->nodes[t].line_height = 1.3f;
-        ui->nodes[t].max_w = 200;
-        if (!o->no_close) {
-            int slot = cui__node_new(ui, cid);
-            cui_node *s = &ui->nodes[slot];
-            s->dir = CUI_STACK; s->align = CUI_ALIGN_CENTER; s->justify = CUI_JUSTIFY_CENTER;
-            s->w = CUI_PX(20); s->h = CUI_PX(20);
-            s->radius = CUI_CORNERS(CUI__R_SMALL);
-            s->bg = sr.pressed ? CUI_C(ui, ACTIVE) : cui_alpha(CUI_C(ui, HOVER), ts->slot_hover * 1.6f);
-            s->self_align = CUI_ALIGN_CENTER;
-            cui__mark_interactive(ui, slot, 0);
-            if (sr.hovered) cui__set_cursor(ui, CUI_CURSOR_HAND);
-            cui__open(ui, slot);
-            cui__icon_node(ui, CUI_ICON_X, 14, cui_mix(CUI_C(ui, TEXT_SECONDARY), CUI_C(ui, FOREGROUND), ts->slot_hover));
-            ui->nodes[ui->node_count - 1].opacity = CUI_MAX(0.001f, ts->xshow);
-            int dot = cui__leaf(ui, 0, CUI_PX(20), CUI_PX(20));
-            cui__dot_paint *dp = CUI_PAINT_DATA(ui, cui__dot_paint);
-            dp->c = CUI_C(ui, TEXT_SECONDARY);
-            dp->alpha = tb->dirty ? 1.0f - ts->xshow : 0.0f;
-            ui->nodes[dot].paint = cui__paint_dirty_dot;
-            ui->nodes[dot].paint_data = dp;
-            cui__close(ui);
-        }
-        cui__close(ui);
-        cui__focus_ring(ui, i, ts->focus);
-        if (!o->no_close) {
-            ui->last_id = cid;
-            cui_tooltip(ui, o->shortcuts && active ? (CUI_MOD_PRIMARY == CUI_MOD_SUPER ? "Close  \xc2\xb7  Cmd W" : "Close  \xc2\xb7  Ctrl W") : "Close");
-        }
-        ui->last_id = tid[k];
-        ui->last_node = i;
-        if (tb->tooltip && st->from < 0) cui_tooltip(ui, tb->tooltip);
-    }
+    for (int k = 0; k < count; k++) cui__dtf_build_tab(&f, k, vis_sel, rad, fs);
     cui__close(ui);
     cui__scroll_end_ex(ui);
     cui_pop_id(ui);
 
     /* selection follows a move, so the app only has to move its own array */
+    int sel = f.sel;
     if (res.move_from >= 0) {
-        int f = res.move_from, t = res.move_to;
-        if (sel == f) sel = t;
-        else if (f < t && sel > f && sel <= t) sel--;
-        else if (f > t && sel >= t && sel < f) sel++;
+        int mf = res.move_from, mt = res.move_to;
+        if (sel == mf) sel = mt;
+        else if (mf < mt && sel > mf && sel <= mt) sel--;
+        else if (mf > mt && sel >= mt && sel < mf) sel++;
     }
     if (sel != *selected) { *selected = sel; res.changed = true; }
-    ui->last_id = id;
+    ui->last_id = f.id;
     return res;
 }

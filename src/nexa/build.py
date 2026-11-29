@@ -67,6 +67,10 @@ CORE_C_FILES: Sequence[str] = (
     "src/cui_flame.c",
     "src/cui_curves.c",
     "src/cui_timeline.c",
+    "src/cui_strings.c",
+    "src/cui_instrument.c",
+    "src/cui_loading.c",
+    "src/cui_voice.c",
 )
 
 

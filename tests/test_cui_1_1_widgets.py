@@ -7,7 +7,7 @@ import nexa as ui
 
 def test_version_and_pure_c99_utilities() -> None:
     assert ui.__version__ == "1.1.0"
-    assert ui.native_version() == "1.1.0"
+    assert ui.native_version() == "1.5.0"
 
     # Headless Myers diff & word diff
     old_src = "alpha\nbeta\ngamma\ndelta\n"

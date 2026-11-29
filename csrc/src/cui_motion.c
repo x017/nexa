@@ -2,12 +2,11 @@
  * loaders, dock, tab bar, control tiles, waveform and a now playing card. */
 #include "cui_internal.h"
 
-#define cui__fs cui__fsz
 
 static bool cui__still(cui_ctx *ui) { return ui->theme.motion <= 0.0f; }
 
 static cui_color cui__mo_accent(cui_ctx *ui) {
-    return ui->accent == CUI_ACCENT_NEUTRAL ? CUI_C(ui, FOREGROUND) : CUI_C(ui, ACCENT);
+    return cui__emphasis(ui);
 }
 
 static int cui__fx_text_node(cui_ctx *ui, const char *text, const cui_text_fx_opts *o, cui_color c) {
@@ -304,6 +303,7 @@ static void cui__paint_number_roll(cui_ctx *ui, cui_node *n, void *data) {
     cui_pop_clip(ui);
 }
 
+/** Roll numbers that fit the animation slots and display longer text in full. */
 void cui_number_roll_ex(cui_ctx *ui, const char *id_str, const char *text, const cui_text_fx_opts *o) {
     cui_text_fx_opts d;
     memset(&d, 0, sizeof d);
@@ -313,12 +313,23 @@ void cui_number_roll_ex(cui_ctx *ui, const char *id_str, const char *text, const
     cui__nr_state *st = cui_state(ui, id, sizeof *st);
     float size = cui__fs(ui, o->size > 0 ? o->size : ui->theme.text_body);
     cui_font font = o->font;
+    /* The affixes are fixed and the middle rolls one code point per slot. */
+    int len = (int)strlen(text), a = 0, b = len;
+    while (a < len && !(text[a] >= '0' && text[a] <= '9')) a++;
+    while (b > a && !(text[b - 1] >= '0' && text[b - 1] <= '9')) b--;
+    if (a > 0 && text[a - 1] == '-') a--;   /* a sign rolls with the figure */
+    if (a >= (int)sizeof st->prefix || len - b >= (int)sizeof st->suffix || b - a > CUI__NR_MAX) {
+        st->init = false;
+        st->w.x = st->w.v = 0;
+        cui_color color = cui__color_set(o->color) ? cui_color_of(ui, o->color) : CUI_C(ui, FOREGROUND);
+        int n = cui__text_node(ui, text, -1, font, size, color, false);
+        ui->nodes[n].id = id;
+        ui->nodes[n].flags |= CUI_NF_TABULAR;
+        ui->nodes[n].line_height = 1.3f;
+        ui->last_id = id;
+        return;
+    }
     if (!st->init || strcmp(st->shown, text) != 0) {
-        /* prefix up to the first digit, suffix after the last one */
-        int len = (int)strlen(text), a = 0, b = len;
-        while (a < len && !(text[a] >= '0' && text[a] <= '9')) a++;
-        while (b > a && !(text[b - 1] >= '0' && text[b - 1] <= '9')) b--;
-        if (a > 0 && text[a - 1] == '-') a--;   /* a sign rolls with the figure */
         snprintf(st->prefix, sizeof st->prefix, "%.*s", a, text);
         snprintf(st->suffix, sizeof st->suffix, "%s", text + b);
         char body[96];
@@ -483,7 +494,7 @@ void cui_spotlight_begin(cui_ctx *ui, const char *id_str, const cui_spotlight_op
     nd->border = 1; nd->border_color = CUI_C(ui, BORDER);   /* rests on its edge, like any card: no shadow */
     cui__spot_paint *p = cui__frame_alloc(ui, sizeof *p);
     p->hover = st->hover; p->mx = st->mx; p->my = st->my;
-    p->c = cui__color_set(o->color) ? cui_color_of(ui, o->color) : (ui->accent == CUI_ACCENT_NEUTRAL ? CUI_C(ui, FOREGROUND) : CUI_C(ui, ACCENT));
+    p->c = cui__color_set(o->color) ? cui_color_of(ui, o->color) : (cui__emphasis(ui));
     p->beam = o->beam && !cui__still(ui);
     p->t = (float)fmod(ui->time, 10000.0);
     nd->paint = cui__paint_spot_over;   /* the lit edge, above the content */
@@ -496,14 +507,14 @@ void cui_spotlight_begin(cui_ctx *ui, const char *id_str, const cui_spotlight_op
     ui->nodes[over].paint = cui__paint_spot_under;
     ui->nodes[over].paint_data = p;
     struct cui_spot_build *b = cui__frame_alloc(ui, sizeof *b);
-    b->node = over; b->prev = (struct cui_spot_build *)ui->spot;
-    ui->spot = b;
+    b->node = over; b->prev = (struct cui_spot_build *)ui->building.spot;
+    ui->building.spot = b;
     ui->last_id = id;
 }
 
 void cui_spotlight_end(cui_ctx *ui) {
-    struct cui_spot_build *b = (struct cui_spot_build *)ui->spot;
-    if (b) ui->spot = b->prev;
+    struct cui_spot_build *b = (struct cui_spot_build *)ui->building.spot;
+    if (b) ui->building.spot = b->prev;
     cui__close(ui);
 }
 
@@ -592,7 +603,7 @@ void cui_loader_ex(cui_ctx *ui, const cui_loader_opts *o) {
 /* Dock                                                                     */
 /* ------------------------------------------------------------------------ */
 
-struct cui_dock_build { cui_id id; float size, mag; bool hot; int k, seps; struct cui_dock_build *prev; };
+struct cui_dock_build { cui_id id; float size, mag, gap; bool hot; int k, seps; struct cui_dock_build *prev; };
 typedef struct { int items, seps; } cui__dock_count;
 
 typedef struct { cui_spring s, press; float hover; } cui__dock_item_state;
@@ -608,19 +619,23 @@ void cui_dock_begin(cui_ctx *ui, const char *id_str, const cui_dock_opts *o) {
     b->mag = o->magnify > 0 ? o->magnify : 1.55f;
     /* on a narrow screen the icons get smaller so the whole dock stays on it */
     cui__dock_count *dc = cui_state(ui, b->id ^ 0xD0C5u, sizeof *dc);
+    b->gap = 8;
     if (dc->items > 0) {
-        float avail = ui->vw - 16 - 16 - 8.0f * (float)(dc->items + dc->seps - 1) - (float)dc->seps;
-        float fit = floorf(avail / (float)dc->items);
-        if (fit < b->size) b->size = CUI_MAX(24.0f, fit);
+        /* viewport less a page margin and the dock's own padding; tighter gaps on phones */
+        float gaps = (float)(dc->items + dc->seps - 1), room = ui->vw - 32 - 16 - (float)dc->seps;
+        float fit = floorf((room - 8.0f * gaps) / (float)dc->items);
+        if (fit < 36) { b->gap = 4; fit = floorf((room - 4.0f * gaps) / (float)dc->items); }
+        /* squeezed onto a narrow screen there is no room to magnify (and no hover on a phone) */
+        if (fit < b->size) { b->size = CUI_MAX(24.0f, fit); b->mag = 1; }
     }
-    b->prev = (struct cui_dock_build *)ui->dock;
-    ui->dock = b;
+    b->prev = (struct cui_dock_build *)ui->building.dock;
+    ui->building.dock = b;
     cui_rect pr = cui__prev_rect(ui, b->id);
     float reach = b->size * (b->mag - 1) + 16;
     b->hot = pr.w > 0 && ui->mx >= pr.x - 8 && ui->mx < pr.x + pr.w + 8 && ui->my >= pr.y - reach && ui->my < pr.y + pr.h + 4 && ui->mouse_inside;
     int n = cui__node_new(ui, b->id);
     cui_node *nd = &ui->nodes[n];
-    nd->dir = CUI_ROW; nd->align = CUI_ALIGN_END; nd->gap = 8;
+    nd->dir = CUI_ROW; nd->align = CUI_ALIGN_END; nd->gap = b->gap;
     nd->pad[0] = nd->pad[1] = nd->pad[3] = 8; nd->pad[2] = 12;
     nd->radius = CUI_CORNERS(b->size * 0.5f + 4);
     nd->bg = cui_alpha(CUI_C(ui, SURFACE_RAISED), ui->mode == CUI_THEME_DARK ? 0.9f : 0.82f);
@@ -659,7 +674,7 @@ bool cui_dock_item_ex(cui_ctx *ui, const char *icon, const char *label, const cu
     cui_dock_item_opts d;
     memset(&d, 0, sizeof d);
     if (!o) o = &d;
-    struct cui_dock_build *b = (struct cui_dock_build *)ui->dock;
+    struct cui_dock_build *b = (struct cui_dock_build *)ui->building.dock;
     if (!b) return false;
     int k = b->k++;
     cui_id iid = cui__hash(&k, sizeof k, b->id ^ 0xD0Cu);
@@ -671,7 +686,7 @@ bool cui_dock_item_ex(cui_ctx *ui, const char *icon, const char *label, const cu
         float dist = (ui->mx - (pr.x + pr.w * 0.5f)) / (b->size * 2.4f);
         if (fabsf(dist) < 1) target = 1 + (b->mag - 1) * (0.5f + 0.5f * cosf(dist * CUI_PI));
     }
-    if (st->s.x <= 0) st->s.x = 1;
+    if (st->s.x <= 0 || b->mag <= 1) { st->s.x = 1; st->s.v = 0; }
     cui__spring(ui, &st->s, target, 0.28f, 0.0f);
     cui__spring(ui, &st->press, r.pressed ? 0.9f : 1.0f, CUI_SPRING_SNAPPY);
     cui__tween(ui, &st->hover, r.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
@@ -695,7 +710,7 @@ bool cui_dock_item_ex(cui_ctx *ui, const char *icon, const char *label, const cu
 }
 
 void cui_dock_separator(cui_ctx *ui) {
-    struct cui_dock_build *b = (struct cui_dock_build *)ui->dock;
+    struct cui_dock_build *b = (struct cui_dock_build *)ui->building.dock;
     float h = b ? b->size * 0.7f : 30;
     int n = cui__leaf(ui, 0, CUI_PX(1), CUI_PX(h));
     ui->nodes[n].bg = CUI_C(ui, BORDER);
@@ -704,13 +719,13 @@ void cui_dock_separator(cui_ctx *ui) {
 }
 
 void cui_dock_end(cui_ctx *ui) {
-    struct cui_dock_build *b = (struct cui_dock_build *)ui->dock;
+    struct cui_dock_build *b = (struct cui_dock_build *)ui->building.dock;
     if (!b) return;
     cui_pop_id(ui);
     cui__close(ui);
     cui__dock_count *dc = cui_state(ui, b->id ^ 0xD0C5u, sizeof *dc);
     dc->items = b->k; dc->seps = b->seps;
-    ui->dock = b->prev;
+    ui->building.dock = b->prev;
     ui->last_id = b->id;
 }
 
@@ -728,6 +743,7 @@ static void cui__paint_tab_bar(cui_ctx *ui, cui_node *n, void *data) {
     cui_draw_rect(ui, (cui_rect){ p->x, r.y + 6, p->w, r.h - 12 }, CUI_CORNERS((r.h - 12) * 0.5f), p->c);
 }
 
+/** Move one tab per arrow press, keeping the move tied to the original focus. */
 bool cui_tab_bar_ex(cui_ctx *ui, const char *id_str, const cui_tab_bar_item *items, int count, int *selected, const cui_tab_bar_opts *o) {
     cui_tab_bar_opts d;
     memset(&d, 0, sizeof d);
@@ -736,6 +752,8 @@ bool cui_tab_bar_ex(cui_ctx *ui, const char *id_str, const cui_tab_bar_item *ite
     cui__tb_state *st = cui_state(ui, id, sizeof *st);
     int sel = selected ? *selected : 0;
     bool changed = false;
+    cui_id move_from = 0, next_focus = 0;
+    int next_tab = -1;
     int n = cui__node_new(ui, id);
     cui_node *nd = &ui->nodes[n];
     nd->dir = CUI_ROW; nd->pad[0] = nd->pad[1] = nd->pad[2] = nd->pad[3] = 6; nd->gap = 4;
@@ -756,9 +774,15 @@ bool cui_tab_bar_ex(cui_ctx *ui, const char *id_str, const cui_tab_bar_item *ite
         cui_id iid = cui__hash(&k, sizeof k, id ^ 0x7AB);
         cui_interact r = cui__interact(ui, iid, CUI_IF_FOCUSABLE);
         if ((r.clicked || r.keyboard_activate) && sel != k) { sel = k; changed = true; }
-        if (r.focused) {
-            if (cui_key_pressed(ui, CUI_KEY_RIGHT) && k + 1 < count) { sel = k + 1; changed = true; ui->focus = cui__hash(&sel, sizeof sel, id ^ 0x7AB); }
-            if (cui_key_pressed(ui, CUI_KEY_LEFT) && k > 0) { sel = k - 1; changed = true; ui->focus = cui__hash(&sel, sizeof sel, id ^ 0x7AB); }
+        if (r.keyboard_focused) {
+            int to = k;
+            if (cui_key_pressed(ui, CUI_KEY_RIGHT) && k + 1 < count) to = k + 1;
+            if (cui_key_pressed(ui, CUI_KEY_LEFT) && k > 0) to = k - 1;
+            if (to != k) {
+                move_from = iid;
+                next_tab = to;
+                next_focus = cui__hash(&to, sizeof to, id ^ 0x7AB);
+            }
         }
         bool on = k == sel;
         float *hv = cui_state(ui, iid, sizeof(float) * 2);
@@ -806,6 +830,12 @@ bool cui_tab_bar_ex(cui_ctx *ui, const char *id_str, const cui_tab_bar_item *ite
                 p->x = st->x.x; p->w = st->w.x;
             }
         }
+    }
+    if (next_focus && ui->focus == move_from) {
+        ui->focus = next_focus;
+        sel = next_tab;
+        changed = true;
+        ui->animating = true;
     }
     cui_pop_id(ui);
     cui__close(ui);
@@ -968,15 +998,9 @@ bool cui_waveform_ex(cui_ctx *ui, const char *id_str, const float *peaks, int co
 /* Now playing                                                              */
 /* ------------------------------------------------------------------------ */
 
-static const char *cui__mmss(cui_ctx *ui, float s) {
-    if (!(s >= 0)) s = 0;
-    int t = (int)s;
-    return cui__frame_printf(ui, "%d:%02d", t / 60, t % 60);
-}
-
-typedef struct { float frac, hover; } cui__scrub_paint;
-static void cui__paint_scrub(cui_ctx *ui, cui_node *n, void *data) {
-    cui__scrub_paint *p = data;
+typedef struct { float frac, hover; } cui__np_scrub_paint;
+static void cui__paint_np_scrub(cui_ctx *ui, cui_node *n, void *data) {
+    cui__np_scrub_paint *p = data;
     cui_rect r = n->rect;
     float th = 4 + 2 * p->hover, y = r.y + (r.h - th) * 0.5f;
     cui_draw_rect(ui, (cui_rect){ r.x, y, r.w, th }, CUI_CORNERS(th * 0.5f), CUI_C(ui, CONTROL_TRACK));
@@ -1022,12 +1046,16 @@ int cui_now_playing_ex(cui_ctx *ui, const char *id_str, cui_now_playing *np, con
     float pos = st->dragging ? st->drag_pos : np->position;
     float frac = np->duration > 0 ? cui__clampf(pos / np->duration, 0, 1) : 0;
     bool compact = o->compact;
-    float art = compact ? 44 : 64;
+    /* a phone: smaller artwork and no previous button, so the title keeps some room */
+    cui_rect rpr = cui__prev_rect(ui, id);
+    bool narrow = !compact && rpr.w > 0 && rpr.w < 300;
+    float art = compact ? 44 : narrow ? 48 : 64;
     int root = cui__node_new(ui, id);
     cui_node *rn = &ui->nodes[root];
     rn->dir = CUI_COLUMN; rn->gap = 14;
     rn->pad[0] = rn->pad[1] = rn->pad[2] = rn->pad[3] = compact ? 10 : 16;
     cui__soft_width(rn, o->width, compact ? 340 : 360);
+    if (!compact) { rn->flags |= CUI_NF_ADAPTIVE; rn->min_w = CUI_MAX(rn->min_w, 224); }
     rn->radius = CUI_CORNERS(ui->theme.radius_panel);
     rn->bg = CUI_C(ui, SURFACE);
     rn->border = 1; rn->border_color = CUI_C(ui, BORDER);
@@ -1064,7 +1092,7 @@ int cui_now_playing_ex(cui_ctx *ui, const char *id_str, cui_now_playing *np, con
     cui_button_opts bo;
     memset(&bo, 0, sizeof bo);
     bo.variant = CUI_BUTTON_GHOST; bo.size = CUI_SIZE_SM;
-    if (!compact) { bo.tooltip = "Previous"; if (cui_icon_button_ex(ui, CUI_ICON_SKIP_BACK, &bo)) result |= CUI_PLAYER_PREV; }
+    if (!compact && !narrow) { bo.tooltip = "Previous"; if (cui_icon_button_ex(ui, CUI_ICON_SKIP_BACK, &bo)) result |= CUI_PLAYER_PREV; }
     /* play / pause */
     cui_interact pr = cui__interact(ui, pid, CUI_IF_FOCUSABLE);
     cui__spring(ui, &st->press, pr.pressed ? 0.9f : 1.0f, CUI_SPRING_SNAPPY);
@@ -1096,9 +1124,9 @@ int cui_now_playing_ex(cui_ctx *ui, const char *id_str, cui_now_playing *np, con
     int t0 = cui__text_node(ui, cui__mmss(ui, pos), -1, CUI_FONT_BODY, fx, CUI_C(ui, TEXT_MUTED), false);
     ui->nodes[t0].flags |= CUI_NF_TABULAR; ui->nodes[t0].line_height = 1.2f;
     int bar = cui__leaf(ui, sid, CUI_FILL, CUI_PX(14));
-    cui__scrub_paint *sp = cui__frame_alloc(ui, sizeof *sp);
+    cui__np_scrub_paint *sp = cui__frame_alloc(ui, sizeof *sp);
     sp->frac = frac; sp->hover = st->hover;
-    ui->nodes[bar].paint = cui__paint_scrub;
+    ui->nodes[bar].paint = cui__paint_np_scrub;
     ui->nodes[bar].paint_data = sp;
     cui__mark_interactive(ui, bar, CUI_IF_DRAG);
     int t1 = cui__text_node(ui, cui__frame_printf(ui, "-%s", cui__mmss(ui, np->duration - pos)), -1, CUI_FONT_BODY, fx, CUI_C(ui, TEXT_MUTED), false);

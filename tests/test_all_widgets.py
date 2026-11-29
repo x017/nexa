@@ -33,7 +33,12 @@ def test_interactive_widget_value_returns_and_events() -> None:
         assert flag is True
 
         # Click the button
-        ctx.input_click(btn_rect.x + 10, btn_rect.y + 10)
+        ctx.input_mouse_move(btn_rect.x + btn_rect.w * 0.5, btn_rect.y + btn_rect.h * 0.5)
+        with ctx.frame():
+            with ctx.column(pad=16, gap=12):
+                flag = ctx.switch("Enable feature", flag)
+                ctx.button("Run")
+        ctx.input_click(btn_rect.x + btn_rect.w * 0.5, btn_rect.y + btn_rect.h * 0.5)
         with ctx.frame():
             with ctx.column(pad=16, gap=12):
                 flag = ctx.switch("Enable feature", flag)

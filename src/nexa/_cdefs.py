@@ -100,6 +100,9 @@ class CuiAppDesc(Structure):
         ("theme", c_int),
         ("accent", c_int),
         ("follow_system_theme", c_bool),
+        ("app_id", c_char_p),
+        ("placement", c_void_p),
+        ("custom_title_bar", c_bool),
     ]
 
 
@@ -253,6 +256,7 @@ class CuiTextOpts(Structure):
         ("selectable", c_bool),
         ("width", CuiSize),
         ("line_height", c_float),
+        ("direction", c_int),
     ]
 
 
@@ -405,6 +409,8 @@ class CuiMenuItemOpts(Structure):
         ("danger", c_bool),
         ("disabled", c_bool),
         ("checked", c_bool),
+        ("font", c_int),
+        ("text_size", c_float),
     ]
 
 
@@ -527,6 +533,11 @@ class CuiChartOpts(Structure):
         ("format", c_char_p),
         ("min", c_float),
         ("max", c_float),
+        ("annotations", c_void_p),
+        ("annotation_count", c_int),
+        ("dither", c_bool),
+        ("x_min", c_double),
+        ("x_max", c_double),
     ]
 
 
@@ -645,6 +656,7 @@ class CuiGridColumn(Structure):
         ("sortable", c_bool),
         ("fixed", c_bool),
         ("priority", c_int),
+        ("descending_first", c_bool),
     ]
 
 
@@ -682,7 +694,7 @@ class CuiCodeOpts(Structure):
 
 
 class CuiJsonOpts(Structure):
-    _fields_ = [("_", c_int), ("expand_depth", c_int), ("max_height", c_float)]
+    _fields_ = [("_", c_int), ("expand_depth", c_int), ("max_height", c_float), ("max_nodes", c_int)]
 
 
 class CuiMarkdownResult(Structure):
@@ -796,7 +808,7 @@ class CuiVizItem(Structure):
 
 
 class CuiTreemapOpts(Structure):
-    _fields_ = [("_", c_int), ("width", CuiSize), ("height", c_float), ("format", c_char_p)]
+    _fields_ = [("_", c_int), ("width", CuiSize), ("height", c_float), ("format", c_char_p), ("selected", POINTER(c_int))]
 
 
 class CuiRadarOpts(Structure):
@@ -812,7 +824,7 @@ class CuiSankeyLink(Structure):
 
 
 class CuiSankeyOpts(Structure):
-    _fields_ = [("_", c_int), ("width", CuiSize), ("height", c_float), ("format", c_char_p), ("node_width", c_float)]
+    _fields_ = [("_", c_int), ("width", CuiSize), ("height", c_float), ("format", c_char_p), ("node_width", c_float), ("node_colors", POINTER(CuiColor))]
 
 
 class CuiWaffleOpts(Structure):
@@ -1039,6 +1051,11 @@ class CuiComposerOpts(Structure):
         ("model", POINTER(c_int)),
         ("max_lines", c_int),
         ("width", CuiSize),
+        ("mic", c_bool),
+        ("recording", c_bool),
+        ("levels", POINTER(c_float)),
+        ("level_count", c_int),
+        ("record_seconds", c_float),
     ]
 
 
@@ -1086,6 +1103,7 @@ class CuiGanttTask(Structure):
         ("tone", c_int),
         ("depends_on", c_int),
         ("milestone", c_bool),
+        ("state", c_int),
     ]
 
 
@@ -1290,7 +1308,7 @@ class CuiMenuBarMenuOpts(Structure):
 
 
 class CuiToolbarOpts(Structure):
-    _fields_ = [("_", c_int), ("no_border", c_bool)]
+    _fields_ = [("_", c_int), ("no_border", c_bool), ("style", c_int)]
 
 
 class CuiToolOpts(Structure):
@@ -1301,6 +1319,8 @@ class CuiToolOpts(Structure):
         ("shortcut", c_char_p),
         ("toggle", POINTER(c_bool)),
         ("disabled", c_bool),
+        ("tone", c_int),
+        ("flyout", c_bool),
     ]
 
 
@@ -1398,6 +1418,8 @@ class CuiTreeTableOpts(Structure):
         ("guides", c_bool),
         ("label", c_void_p),
         ("user", c_void_p),
+        ("draggable", c_bool),
+        ("can_drop", c_void_p),
     ]
 
 
@@ -1410,6 +1432,10 @@ class CuiTreeTableEvents(Structure):
         ("load_count", c_int),
         ("selection_changed", c_bool),
         ("sort_changed", c_bool),
+        ("dropped", POINTER(c_int)),
+        ("drop_count", c_int),
+        ("drop_target", c_int),
+        ("drop_where", c_int),
     ]
 
 
@@ -1460,6 +1486,8 @@ class CuiCodeEditorOpts(Structure):
         ("no_line_numbers", c_bool),
         ("autofocus", c_bool),
         ("placeholder", c_char_p),
+        ("marks", c_void_p),
+        ("mark_count", c_int),
     ]
 
 

@@ -3,7 +3,6 @@
  * breadcrumb, pagination and stepper. */
 #include "cui_internal.h"
 
-static float cui__fs(cui_ctx *ui, float size) { return size * ui->theme.font_scale; }
 
 typedef struct {
     float hover, focus;
@@ -58,6 +57,7 @@ static void cui__paint_toggle(cui_ctx *ui, cui_node *n, void *data) {
         float tw = (d + stretch) * sx, tht = d * sy;
         float grow = tw - (d + stretch);   /* anchored at the end it leaves from, so it never pokes out of the track */
         x = cui__clampf(x - grow * t, r.x + pad, r.x + w - pad - tw);
+        if (n->rtl) x = r.x + r.w - (x - r.x) - tw;
         cui_rect th = { x, r.y + pad + (d - tht) * 0.5f, tw, tht };
         cui_vec2 o1 = { 0, 1 }, o2 = { 0, 2 };
         cui_draw_shadow(ui, th, CUI_CORNERS(d * 0.5f), 2, 0, o1, cui__rgba(0, 0, 0, ui->mode == CUI_THEME_DARK ? 90 : 36));
@@ -189,9 +189,14 @@ typedef struct {
     float hover, focus, active;
     bool dragging;
     bool init;
+    bool rtl;   /* the direction the track was laid out in last frame (set when painted) */
 } cui__slider_state;
 
-typedef struct { float t, over, hover, active, focus; bool disabled; float lo_t; bool range; } cui__slider_paint;
+typedef struct {
+    float t, over, hover, active, focus, lo_t;
+    bool disabled, range, focus_low;
+    bool *rtl_out;
+} cui__slider_paint;
 
 static float cui__rubber(float d) {
     /* stretch that grows fast at first then saturates, like rubber */
@@ -200,9 +205,26 @@ static float cui__rubber(float d) {
     return s * 22.0f * (1.0f - expf(-a / 70.0f));
 }
 
+/** Point toward the selected endpoint when both thumbs occupy the same spot. */
+static void cui__draw_range_thumb_direction(cui_ctx *ui, cui_rect thumb, bool left, float alpha) {
+    if (alpha <= 0.01f) return;
+    float x = thumb.x + thumb.w * 0.5f, y = thumb.y + thumb.h * 0.5f;
+    float dir = left ? -1.0f : 1.0f;
+    cui_rect badge = { x - 5.5f, y - 5.5f, 11, 11 };
+    cui_draw_rect(ui, badge, CUI_CORNERS(5.5f), cui_alpha(CUI_C(ui, BACKGROUND), alpha));
+    cui_color ink = cui_alpha(CUI_C(ui, FOREGROUND), alpha);
+    cui_vec2 tip = { x + dir * 2, y };
+    cui_draw_line(ui, (cui_vec2){ x - dir, y - 3 }, tip, 1.5f, ink);
+    cui_draw_line(ui, tip, (cui_vec2){ x - dir, y + 3 }, 1.5f, ink);
+}
+
+/** Paint the ring over both thumbs so it remains visible where they meet. */
 static void cui__paint_slider(cui_ctx *ui, cui_node *n, void *data) {
     cui__slider_paint *p = data;
     cui_rect r = n->rect;
+    if (p->rtl_out) *p->rtl_out = n->rtl;   /* the next frame reads the pointer the same way */
+    /* laid out left to right below; right to left mirrors each rectangle in the track */
+#define CUI__MIRROR(rc) do { if (n->rtl) (rc).x = 2.0f * r.x + r.w - ((rc).x + (rc).w); } while (0)
     float thumb = 18;
     float pad = thumb * 0.5f;
     float x0 = r.x + pad, x1 = r.x + r.w - pad;
@@ -214,6 +236,7 @@ static void cui__paint_slider(cui_ctx *ui, cui_node *n, void *data) {
     float tx1 = x1 + pad + (over > 0 ? over : 0);
     float cy = r.y + r.h * 0.5f;
     cui_rect track = { tx0, cy - th * 0.5f, tx1 - tx0, th };
+    CUI__MIRROR(track);
     cui_draw_rect(ui, track, CUI_CORNERS(th * 0.5f), cui_mix(CUI_C(ui, CONTROL_TRACK), CUI_C(ui, CONTROL_TRACK_HOVER), p->hover));
     float tpos = x0 + (x1 - x0) * cui__clampf(p->t, 0, 1);
     if (p->t >= 1.0f && over > 0) tpos += over;
@@ -224,18 +247,25 @@ static void cui__paint_slider(cui_ctx *ui, cui_node *n, void *data) {
         if (p->lo_t <= 0.0f && over < 0) fstart += over;
     }
     cui_rect fill = { fstart, track.y, CUI_MAX(0, tpos - fstart), th };
+    CUI__MIRROR(fill);
     cui_draw_rect(ui, fill, CUI_CORNERS(th * 0.5f), CUI_C(ui, CONTROL_ON));
     float positions[2] = { tpos, fstart };
     int thumbs = p->range ? 2 : 1;
+    cui_rect focused_thumb = { 0 };
     for (int k = 0; k < thumbs; k++) {
         float ts = thumb * (1.0f + 0.08f * p->hover - 0.06f * p->active);
         cui_rect tr = { positions[k] - ts * 0.5f, cy - ts * 0.5f, ts, ts };
+        CUI__MIRROR(tr);
         cui_vec2 o1 = { 0, 1 }, o2 = { 0, 2 };
         cui_draw_shadow(ui, tr, CUI_CORNERS(ts * 0.5f), 2, 0, o1, cui__rgba(0, 0, 0, ui->mode == CUI_THEME_DARK ? 90 : 38));
         cui_draw_shadow(ui, tr, CUI_CORNERS(ts * 0.5f), 6, 0, o2, cui__rgba(0, 0, 0, ui->mode == CUI_THEME_DARK ? 50 : 16));
         cui_draw_rect_border(ui, tr, CUI_CORNERS(ts * 0.5f), CUI_C(ui, CONTROL_THUMB), cui__rgba(0, 0, 0, 22), 0.5f);
-        if (k == 0) cui__draw_focus_ring(ui, tr, CUI_CORNERS(ts * 0.5f), p->focus);
+        if (k == (p->focus_low ? 1 : 0)) focused_thumb = tr;
     }
+    cui__draw_focus_ring(ui, focused_thumb, CUI_CORNERS(focused_thumb.w * 0.5f), p->focus);
+    if (p->range && fabsf(positions[0] - positions[1]) < 0.5f)
+        cui__draw_range_thumb_direction(ui, focused_thumb, p->focus_low != n->rtl, p->focus);
+#undef CUI__MIRROR
 }
 
 static void cui__slider_header(cui_ctx *ui, const char *label, const char *value_text) {
@@ -252,6 +282,18 @@ static void cui__slider_header(cui_ctx *ui, const char *label, const char *value
     cui__close(ui);
 }
 
+/** Apply the same keyboard increments and reading direction to every thumb. */
+float cui__slider_keys(cui_ctx *ui, float t, float step, bool rtl) {
+    cui_key less = rtl ? CUI_KEY_RIGHT : CUI_KEY_LEFT, more = rtl ? CUI_KEY_LEFT : CUI_KEY_RIGHT;
+    if (ui->mods & CUI_MOD_SHIFT) step *= 10;
+    if (cui_key_pressed(ui, less) || cui_key_pressed(ui, CUI_KEY_DOWN)) t -= step;
+    if (cui_key_pressed(ui, more) || cui_key_pressed(ui, CUI_KEY_UP)) t += step;
+    if (cui_key_pressed(ui, CUI_KEY_HOME)) t = 0;
+    if (cui_key_pressed(ui, CUI_KEY_END)) t = 1;
+    return cui__clampf(t, 0, 1);
+}
+
+/** A single-thumb slider uses a caller-supplied step or one percent of its range. */
 bool cui_slider_ex(cui_ctx *ui, const char *label, float *value, float min, float max, const cui_slider_opts *o) {
     cui_slider_opts d;
     memset(&d, 0, sizeof d);
@@ -272,14 +314,16 @@ bool cui_slider_ex(cui_ctx *ui, const char *label, float *value, float min, floa
     float x0 = pr.x + pad, x1 = pr.x + pr.w - pad;
     bool jumped = false;
     if (r.active && ui->mdown[0] && pr.w > 0) {
-        float mt = (ui->mx - x0) / (x1 - x0);
+        /* right to left, the minimum is at the right end */
+        float mx = st->rtl ? x0 + x1 - ui->mx : ui->mx;
+        float mt = (mx - x0) / (x1 - x0);
         if (ui->mpressed[0]) {
             st->dragging = true;
             jumped = fabsf(mt - t) > 0.02f;
         }
         float over = 0;
-        if (ui->mx < x0) over = cui__rubber(ui->mx - x0);
-        else if (ui->mx > x1) over = cui__rubber(ui->mx - x1);
+        if (mx < x0) over = cui__rubber(mx - x0);
+        else if (mx > x1) over = cui__rubber(mx - x1);
         st->over.x = over; st->over.v = 0;
         t = cui__clampf(mt, 0, 1);
     } else {
@@ -288,11 +332,7 @@ bool cui_slider_ex(cui_ctx *ui, const char *label, float *value, float min, floa
     /* keyboard */
     if (r.focused) {
         float step = o->step > 0 ? o->step / (max - min) : 0.01f;
-        if (cui_key_pressed(ui, CUI_KEY_LEFT) || cui_key_pressed(ui, CUI_KEY_DOWN)) t -= step * ((ui->mods & CUI_MOD_SHIFT) ? 10 : 1);
-        if (cui_key_pressed(ui, CUI_KEY_RIGHT) || cui_key_pressed(ui, CUI_KEY_UP)) t += step * ((ui->mods & CUI_MOD_SHIFT) ? 10 : 1);
-        if (cui_key_pressed(ui, CUI_KEY_HOME)) t = 0;
-        if (cui_key_pressed(ui, CUI_KEY_END)) t = 1;
-        t = cui__clampf(t, 0, 1);
+        t = cui__slider_keys(ui, t, step, st->rtl);
     }
     float v = min + t * (max - min);
     if (o->step > 0) v = min + roundf((v - min) / o->step) * o->step;
@@ -321,6 +361,7 @@ bool cui_slider_ex(cui_ctx *ui, const char *label, float *value, float min, floa
     cui__mark_interactive(ui, tr, CUI_IF_FOCUSABLE);
     cui__slider_paint *p = cui__frame_alloc(ui, sizeof *p);
     p->t = st->thumb.x; p->over = st->over.x; p->hover = st->hover; p->active = st->active; p->focus = st->focus;
+    p->rtl_out = &st->rtl;
     ui->nodes[tr].paint = cui__paint_slider;
     ui->nodes[tr].paint_data = p;
     cui__close(ui);
@@ -328,8 +369,9 @@ bool cui_slider_ex(cui_ctx *ui, const char *label, float *value, float min, floa
     return *value != old;
 }
 
-typedef struct { int grabbed; cui_spring a, b; float hover; bool init; } cui__range_state;
+typedef struct { int grabbed; cui_spring a, b; float hover, focus; bool init; bool rtl; } cui__range_state;
 
+/** The range has one Tab stop. Space switches the thumb moved by the slider keys. */
 bool cui_range_slider(cui_ctx *ui, const char *label, float *lo, float *hi, float min, float max) {
     if (max <= min) max = min + 1;
     cui_id id = cui_make_id(ui, label ? label : "range");
@@ -342,15 +384,22 @@ bool cui_range_slider(cui_ctx *ui, const char *label, float *lo, float *hi, floa
     cui_rect pr = cui__prev_rect(ui, track_id);
     float x0 = pr.x + 9, x1 = pr.x + pr.w - 9;
     if (r.active && ui->mdown[0] && pr.w > 0) {
-        float mt = cui__clampf((ui->mx - x0) / (x1 - x0), 0, 1);
+        float mx = st->rtl ? x0 + x1 - ui->mx : ui->mx;
+        float mt = cui__clampf((mx - x0) / (x1 - x0), 0, 1);
         if (ui->mpressed[0]) st->grabbed = fabsf(mt - ta) < fabsf(mt - tb) ? 0 : 1;
         if (st->grabbed == 0) ta = CUI_MIN(mt, tb); else tb = CUI_MAX(mt, ta);
+    } else if (r.keyboard_focused) {
+        if (cui_key_pressed(ui, CUI_KEY_SPACE)) st->grabbed = 1 - st->grabbed;
+        float thumb = cui__slider_keys(ui, st->grabbed == 0 ? ta : tb, 0.01f, st->rtl);
+        if (st->grabbed == 0) ta = CUI_MIN(thumb, tb);
+        else tb = CUI_MAX(thumb, ta);
     }
     *lo = min + ta * (max - min);
     *hi = min + tb * (max - min);
     cui__spring(ui, &st->a, ta, 0.22f, 0);
     cui__spring(ui, &st->b, tb, 0.22f, 0);
     cui__tween(ui, &st->hover, (r.hovered || r.active) ? 1.0f : 0.0f, CUI__T_HOVER);
+    cui__tween(ui, &st->focus, r.focus_visible ? 1.0f : 0.0f, CUI__T_FOCUS);
     int col = cui__node_new(ui, id);
     ui->nodes[col].gap = 6;
     ui->nodes[col].w = CUI_FILL;
@@ -362,6 +411,8 @@ bool cui_range_slider(cui_ctx *ui, const char *label, float *lo, float *hi, floa
     cui__mark_interactive(ui, tr, CUI_IF_FOCUSABLE);
     cui__slider_paint *p = cui__frame_alloc(ui, sizeof *p);
     p->t = st->b.x; p->lo_t = st->a.x; p->range = true; p->hover = st->hover;
+    p->focus = st->focus; p->focus_low = st->grabbed == 0;
+    p->rtl_out = &st->rtl;
     ui->nodes[tr].paint = cui__paint_slider;
     ui->nodes[tr].paint_data = p;
     cui__close(ui);
@@ -553,11 +604,25 @@ static bool cui__segments(cui_ctx *ui, const char *id_str, const char *const *it
         st->x.x = st->l.x; st->w.x = st->r.x - st->l.x;
     }
     float h = cui__control_height(ui, size);
+    /* squeezed (a phone): segments drop to 8px side padding before their labels truncate. The row
+       keeps asking for its natural width, so it gets the roomy padding back once there is room */
+    float seg_pad = kind == 0 ? 14 : 10, natural = 0, lfs = cui__fs(ui, size == CUI_SIZE_SM ? ui->theme.text_sm : ui->theme.text_body);
+    bool tight = false;
+    if (!full_width && kind != 1) {
+        for (int k = 0; k < count; k++) {
+            bool lab = items[k] && cui__display_len(items[k]) > 0, ic = icons && icons[k];
+            float iw = ic ? ceilf(cui__text_width(ui, CUI_FONT_ICONS, 16, icons[k], -1, false) * 4) / 4 + 6 : 0;
+            natural += lab ? 2 * seg_pad + iw + ceilf(cui__text_width(ui, CUI_FONT_MEDIUM, lfs, items[k], cui__display_len(items[k]), false) * 4) / 4 : (kind == 1 ? h : h - (kind == 0 ? 6 : 4));
+        }
+        natural += kind == 0 ? 6 : 4 * (float)(count - 1);
+        tight = cr.w > 0 && cr.w < natural - 0.5f;
+    }
     int row = cui__node_new(ui, id);
     cui_node *rn = &ui->nodes[row];
     rn->dir = CUI_ROW;
     rn->align = CUI_ALIGN_CENTER;
     if (full_width) { rn->w = CUI_FILL; rn->self_align = CUI_ALIGN_STRETCH; }
+    else if (kind != 1) cui__soft_width(rn, CUI_FIT, natural);
     else rn->self_align = CUI__ALIGN_NOSTRETCH;
     float inner_h = h;
     if (kind == 0) {
@@ -599,7 +664,7 @@ static bool cui__segments(cui_ctx *ui, const char *id_str, const char *const *it
         cui_node *in = &ui->nodes[it];
         in->dir = CUI_ROW; in->align = CUI_ALIGN_CENTER; in->justify = CUI_JUSTIFY_CENTER; in->gap = 6;
         in->h = CUI_PX(kind == 1 ? h : inner_h);
-        in->pad[1] = in->pad[3] = kind == 0 ? 14 : 10;
+        in->pad[1] = in->pad[3] = tight ? 8 : seg_pad;
         bool icon_only = icons && icons[k] && (!items[k] || cui__display_len(items[k]) == 0);
         if (icon_only) { in->pad[1] = in->pad[3] = 0; in->w = CUI_PX(kind == 1 ? h : inner_h); }   /* square segment */
         if (full_width) in->w = CUI_FILL;
@@ -630,11 +695,17 @@ static bool cui__segments(cui_ctx *ui, const char *id_str, const char *const *it
     return *index != old;
 }
 
-/* the baseline under a tab row, painted before the tabs so the active
- * indicator sits on top of it rather than above it */
-static void cui__paint_tab_baseline(cui_ctx *ui, cui_node *n, void *data) {
-    cui_color *c = data;
-    cui_draw_rect(ui, (cui_rect){ n->rect.x, n->rect.y + n->rect.h - 1, n->rect.w, 1 }, CUI_CORNERS(0), *c);
+/* What a tab strip paints: the underline variant's baseline, painted before the
+ * tabs so the active indicator sits on top of it rather than above it, and
+ * whether the selection still waits for a laid out strip to scroll into. */
+typedef struct { cui_color border; bool baseline, reveal; } cui__tab_strip_paint;
+
+/** Paint the strip's baseline. A selection still waiting to be revealed asks for the
+ * next frame once layout gives the strip a width, which only layout knows. */
+static void cui__paint_tab_strip(cui_ctx *ui, cui_node *n, void *data) {
+    cui__tab_strip_paint *p = data;
+    if (p->baseline) cui_draw_rect(ui, (cui_rect){ n->rect.x, n->rect.y + n->rect.h - 1, n->rect.w, 1 }, CUI_CORNERS(0), p->border);
+    if (p->reveal && n->rect.w > 0) cui_request_redraw(ui);
 }
 
 void cui__paint_focus_ring_node(cui_ctx *ui, cui_node *n, void *data) {
@@ -649,6 +720,7 @@ bool cui_segmented_ex(cui_ctx *ui, const char *id, const char *const *items, int
     return cui__segments(ui, id, items, o->icons, count, index, 0, o->size, o->full_width);
 }
 
+/** Scroll a newly selected tab into view once the strip and the tab have been laid out. */
 bool cui_tabs_ex(cui_ctx *ui, const char *id, const char *const *items, int count, int *index, const cui_tabs_opts *o) {
     cui_tabs_opts d;
     memset(&d, 0, sizeof d);
@@ -660,16 +732,20 @@ bool cui_tabs_ex(cui_ctx *ui, const char *id, const char *const *items, int coun
      * selected tab into view. */
     cui_id sid = cui_make_id(ui, id) ^ 0x7AB5u;
     cui_scroll_state *ss = cui_state(ui, sid, sizeof *ss);
-    int *last = cui_state(ui, sid ^ 0x1u, sizeof(int));   /* last index + 1, so 0 means unset */
-    if (*index >= 0 && *index < count && last[0] != *index + 1 && ss->content_w > ss->view_w + 0.5f) {
+    int *shown = cui_state(ui, sid ^ 0x1u, sizeof *shown);   /* the tab last brought into view, plus one */
+    bool reveal = *index >= 0 && *index < count && *shown != *index + 1;
+    if (reveal) {
         cui_rect vr = cui__prev_rect(ui, sid), tr = cui__prev_rect(ui, cui__hash(index, sizeof *index, cui_make_id(ui, id)));
         if (vr.w > 0 && tr.w > 0) {
-            float margin = 24;
-            if (tr.x < vr.x) ss->tx -= vr.x - tr.x + margin;
-            else if (tr.x + tr.w > vr.x + vr.w) ss->tx += tr.x + tr.w - (vr.x + vr.w) + margin;
+            if (ss->content_w > ss->view_w + 0.5f) {
+                float margin = 24;
+                if (tr.x < vr.x) ss->tx -= vr.x - tr.x + margin;
+                else if (tr.x + tr.w > vr.x + vr.w) ss->tx += tr.x + tr.w - (vr.x + vr.w) + margin;
+            }
+            *shown = *index + 1;
+            reveal = false;
         }
     }
-    if (*index >= 0) last[0] = *index + 1;
     cui_box sb;
     memset(&sb, 0, sizeof sb);
     sb.width = CUI_FILL;
@@ -678,11 +754,13 @@ bool cui_tabs_ex(cui_ctx *ui, const char *id, const char *const *items, int coun
     ui->nodes[col].self_align = pill ? CUI__ALIGN_NOSTRETCH : CUI_ALIGN_STRETCH;
     if (pill) ui->nodes[col].w = CUI_FIT;
     ss->fade = cui__backdrop(ui);
-    if (!pill) {
-        cui_color *bc = cui__frame_alloc(ui, sizeof *bc);
-        *bc = CUI_C(ui, BORDER);
-        ui->nodes[col].paint = cui__paint_tab_baseline;
-        ui->nodes[col].paint_data = bc;
+    if (!pill || reveal) {
+        cui__tab_strip_paint *sp = cui__frame_alloc(ui, sizeof *sp);
+        sp->border = CUI_C(ui, BORDER);
+        sp->baseline = !pill;
+        sp->reveal = reveal;
+        ui->nodes[col].paint = cui__paint_tab_strip;
+        ui->nodes[col].paint_data = sp;
     }
     bool r = cui__segments(ui, id, items, o->icons, count, index, pill ? 2 : 1, CUI_SIZE_MD, o->full_width);
     cui__scroll_end_ex(ui);
@@ -699,6 +777,8 @@ typedef struct {
     int first_node;
     float target_dy, target_h;
     bool has_target, init;
+    bool has_selected;     /* an item of the group was selected in the frame being built */
+    uint8_t unselected;    /* frames in a row that ended with no item selected */
     cui_spring y, h;
 } cui__nav_group;
 
@@ -719,9 +799,17 @@ bool cui_nav_item_ex(cui_ctx *ui, const char *label, const cui_nav_opts *o) {
     cui__spring(ui, &st->press, r.pressed ? CUI__PRESS_WIDE : 1.0f, CUI_SPRING_SNAPPY);
     bool first = g->frame != ui->frame;
     if (first) {
+        /* no item selected for two frames in a row: drop the highlight, so the next
+         * selection appears in place instead of gliding from the item selected before.
+         * One frame is not enough: clicking an item above the selected one leaves a frame
+         * with none selected (the click is seen after the old item is drawn unselected). */
+        g->unselected = g->has_selected ? 0 : (uint8_t)(g->unselected < 255 ? g->unselected + 1 : 255);
+        if (g->unselected >= 2) g->has_target = g->init = false;
+        g->has_selected = false;
         g->frame = ui->frame;
         g->first_id = id;
     }
+    if (o->selected) g->has_selected = true;
     if (o->selected && cui__has_prev_rect(ui, id) && cui__has_prev_rect(ui, g->first_id)) {
         cui_rect me = cui__prev_rect(ui, id), f0 = cui__prev_rect(ui, g->first_id);
         g->target_dy = me.y - f0.y;
@@ -807,6 +895,7 @@ void cui_nav_section(cui_ctx *ui, const char *title) {
 /* Breadcrumb, pagination, stepper                                          */
 /* ------------------------------------------------------------------------ */
 
+/** Only ancestors take keyboard focus. The last label describes the current page. */
 int cui_breadcrumb(cui_ctx *ui, const char *const *items, int count) {
     int clicked = -1;
     int row = cui__node_new(ui, 0);
@@ -819,13 +908,13 @@ int cui_breadcrumb(cui_ctx *ui, const char *const *items, int count) {
         } else {
             cui_id id = cui_make_id(ui, items[k]);
             cui_interact r = cui__interact(ui, id, CUI_IF_FOCUSABLE);
-            float *hv = cui_state(ui, id, sizeof(float));
-            cui__tween(ui, hv, r.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
+            float hv_v = cui__hover_fade(ui, id, r.hovered, CUI__T_HOVER), *hv = &hv_v;
             int t = cui__text_node(ui, items[k], cui__display_len(items[k]), CUI_FONT_BODY, cui__fs(ui, ui->theme.text_body),
                                    cui_mix(CUI_C(ui, TEXT_SECONDARY), CUI_C(ui, FOREGROUND), *hv), false);
             ui->nodes[t].id = id;
             ui->nodes[t].line_height = 1.3f;
             cui__mark_interactive(ui, t, CUI_IF_FOCUSABLE);
+            cui__focus_ring(ui, t, r.focus_visible ? 1.0f : 0.0f);
             if (r.hovered) cui__set_cursor(ui, CUI_CURSOR_HAND);
             if (r.clicked) clicked = k;
             cui__icon_node(ui, CUI_ICON_CHEVRON_RIGHT, 14, CUI_C(ui, TEXT_MUTED));
@@ -835,10 +924,10 @@ int cui_breadcrumb(cui_ctx *ui, const char *const *items, int count) {
     return clicked;
 }
 
+/** Selection marks the current page, while the ring marks the next key target. */
 static bool cui__page_button(cui_ctx *ui, cui_id id, const char *text, bool selected) {
     cui_interact r = cui__interact(ui, id, CUI_IF_FOCUSABLE);
-    float *hv = cui_state(ui, id, sizeof(float));
-    cui__tween(ui, hv, r.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
+    float hv_v = cui__hover_fade(ui, id, r.hovered, CUI__T_HOVER), *hv = &hv_v;
     int i = cui__node_new(ui, id);
     cui_node *n = &ui->nodes[i];
     n->w = CUI_PX(32); n->h = CUI_PX(32);
@@ -847,6 +936,7 @@ static bool cui__page_button(cui_ctx *ui, cui_id id, const char *text, bool sele
     n->radius = CUI_CORNERS(CUI__R_CONTROL(ui, 32));
     n->bg = selected ? CUI_C(ui, ACTIVE) : cui_alpha(CUI_C(ui, HOVER), *hv);
     cui__mark_interactive(ui, i, CUI_IF_FOCUSABLE);
+    cui__focus_ring(ui, i, r.focus_visible ? 1.0f : 0.0f);
     if (r.hovered) cui__set_cursor(ui, CUI_CURSOR_HAND);
     cui__open(ui, i);
     int t = cui__text_node(ui, text, -1, selected ? CUI_FONT_MEDIUM : CUI_FONT_BODY, cui__fs(ui, ui->theme.text_body),
@@ -857,12 +947,62 @@ static bool cui__page_button(cui_ctx *ui, cui_id id, const char *text, bool sele
     return r.clicked;
 }
 
+enum { CUI__PAGER_WIDE_WIDTH = 2 * 36 + 7 * 32 + 8 * 2 };
+typedef struct { float available; bool measured; } cui__pager_width;
+
+/** A fit box can grow up to the space its parent offers after sibling allocation. */
+static float cui__pager_inner_width(cui_ctx *ui, const cui_node *box) {
+    float width = box->rect.w;
+    if (box->w.kind == CUI_SIZE_FIT && box->parent >= 0 && !(box->flags & (CUI_NF_FLOATING | CUI_NF_ABSOLUTE))) {
+        const cui_node *parent = &ui->nodes[box->parent];
+        if (parent->dir != CUI_GRID && !(parent->flags & CUI_NF_SCROLL_X)) {
+            float inner = cui__pager_inner_width(ui, parent);
+            width = inner;
+            if (parent->dir == CUI_ROW && !(parent->flags & CUI_NF_ROW_WRAP)) {
+                width -= parent->gap * (float)(parent->child_count - 1);
+                for (int c = parent->first; c >= 0; c = ui->nodes[c].next) {
+                    const cui_node *sibling = &ui->nodes[c];
+                    if (sibling == box) continue;
+                    float reserved = sibling->rect.w;
+                    if (sibling->w.kind == CUI_SIZE_PERCENT)
+                        reserved = cui__clampf(inner * sibling->w.value / 100.0f, sibling->min_w, sibling->max_w);
+                    else if (sibling->w.kind == CUI_SIZE_GROW)
+                        reserved = CUI_MIN(reserved, CUI_MAX(sibling->minc_w, sibling->min_w));
+                    width -= reserved;
+                }
+            }
+            width = cui__clampf(width, box->min_w, box->max_w);
+        }
+    }
+    return CUI_MAX(0, width - box->pad[1] - box->pad[3]);
+}
+
+/** Keep compactness independent of the width already chosen by the pager. */
+static void cui__measure_pager_width(cui_ctx *ui, cui_node *row, void *data) {
+    cui__pager_width *width = data;
+    const cui_node *parent = &ui->nodes[row->parent];
+    float available = cui__pager_inner_width(ui, parent);
+    if ((available < CUI__PAGER_WIDE_WIDTH) != (width->available < CUI__PAGER_WIDE_WIDTH))
+        ui->animating = true;
+    width->available = available;
+    width->measured = true;
+}
+
+/** Choose how many page buttons fit the container's measured content width. */
 bool cui_pagination(cui_ctx *ui, const char *id_str, int *page, int page_count) {
     if (page_count < 1) page_count = 1;
     int old = *page;
     cui_push_id(ui, id_str);
     int row = cui__node_new(ui, 0);
     ui->nodes[row].dir = CUI_ROW; ui->nodes[row].gap = 2; ui->nodes[row].self_align = CUI__ALIGN_NOSTRETCH;
+    bool compact = false;
+    if (page_count > 7 && ui->nodes[row].parent >= 0) {
+        cui__pager_width *width = cui_state(ui, cui_make_id(ui, "#pager-width"), sizeof *width);
+        if (!width->measured) width->available = cui_viewport_size(ui).x - 32;
+        compact = width->available < CUI__PAGER_WIDE_WIDTH;
+        ui->nodes[row].paint = cui__measure_pager_width;
+        ui->nodes[row].paint_data = width;
+    }
     cui__open(ui, row);
     cui_button_opts bo;
     memset(&bo, 0, sizeof bo);
@@ -870,7 +1010,13 @@ bool cui_pagination(cui_ctx *ui, const char *id_str, int *page, int page_count) 
     if (cui_icon_button_ex(ui, CUI_ICON_CHEVRON_LEFT, &bo)) (*page)--;
     int pages[9], n = 0;
     if (page_count <= 7) { for (int k = 0; k < page_count; k++) pages[n++] = k; }
-    else {
+    else if (compact) {
+        pages[n++] = 0;
+        if (*page > 1) pages[n++] = -1;
+        if (*page > 0 && *page < page_count - 1) pages[n++] = *page;
+        if (*page < page_count - 2) pages[n++] = -2;
+        pages[n++] = page_count - 1;
+    } else {
         pages[n++] = 0;
         int a = CUI_MAX(1, *page - 1), b = CUI_MIN(page_count - 2, *page + 1);
         if (*page <= 2) { a = 1; b = 3; }
@@ -920,9 +1066,30 @@ static void cui__paint_step(cui_ctx *ui, cui_node *n, void *data) {
     }
 }
 
+/** Key the measurement by its layout slot, including anonymous ancestors.
+ * Sibling reflow changes descendant counts, so use only sibling positions. */
+static cui_id cui__stepper_layout_id(cui_ctx *ui) {
+    cui_id id = cui_make_id(ui, "#stepper");
+    for (int depth = ui->parent_depth - 1; depth >= 0; depth--) {
+        const cui_node *parent = &ui->nodes[ui->parents[depth]];
+        id = cui__hash(&parent->child_count, sizeof parent->child_count, id);
+        if (parent->id) return cui__hash(&parent->id, sizeof parent->id, id);
+    }
+    return id;
+}
+
+/** Each stepper adapts to its own width, even when captions repeat elsewhere. */
 void cui_stepper(cui_ctx *ui, const char *const *steps, int count, int current) {
-    int row = cui__node_new(ui, 0);
-    ui->nodes[row].dir = CUI_ROW; ui->nodes[row].gap = 10; ui->nodes[row].w = CUI_FILL; ui->nodes[row].self_align = CUI_ALIGN_STRETCH;
+    /* narrower than every label needs (a phone), only the current step keeps its label;
+       the others show their circle, so nothing is cut to "Ac..." */
+    cui_id sid = cui__stepper_layout_id(ui);
+    cui_rect pr = cui__prev_rect(ui, sid);
+    float need = 0, fs = cui__fs(ui, ui->theme.text_body);
+    for (int k = 0; k < count; k++)
+        need += 32 + cui__text_width(ui, k == current ? CUI_FONT_MEDIUM : CUI_FONT_BODY, fs, steps[k] ? steps[k] : "", -1, false) + (k < count - 1 ? 36 : 0);
+    bool compact = pr.w > 0 && pr.w + 0.5f < need;
+    int row = cui__node_new(ui, sid);
+    ui->nodes[row].dir = CUI_ROW; ui->nodes[row].gap = compact ? 6 : 10; ui->nodes[row].w = CUI_FILL; ui->nodes[row].self_align = CUI_ALIGN_STRETCH;
     cui__open(ui, row);
     for (int k = 0; k < count; k++) {
         int item = cui__node_new(ui, 0);
@@ -944,14 +1111,16 @@ void cui_stepper(cui_ctx *ui, const char *const *steps, int count, int current) 
             ui->nodes[t].line_height = 1.0f;
         }
         cui__close(ui);
-        int t = cui__text_node(ui, steps[k], -1, k == current ? CUI_FONT_MEDIUM : CUI_FONT_BODY, cui__fs(ui, ui->theme.text_body),
-                               k <= current ? CUI_C(ui, FOREGROUND) : CUI_C(ui, TEXT_SECONDARY), false);
-        ui->nodes[t].line_height = 1.3f;
+        if (!compact || k == current) {
+            int t = cui__text_node(ui, steps[k], -1, k == current ? CUI_FONT_MEDIUM : CUI_FONT_BODY, fs,
+                                   k <= current ? CUI_C(ui, FOREGROUND) : CUI_C(ui, TEXT_SECONDARY), false);
+            ui->nodes[t].line_height = 1.3f;
+        }
         cui__close(ui);
         if (k < count - 1) {
             int line = cui__leaf(ui, 0, CUI_FILL, CUI_PX(1));
             ui->nodes[line].bg = k < current ? CUI_C(ui, CONTROL_ON) : CUI_C(ui, BORDER);
-            ui->nodes[line].min_w = 16;
+            ui->nodes[line].min_w = compact ? 12 : 16;
         }
     }
     cui__close(ui);

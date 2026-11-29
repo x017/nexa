@@ -20,7 +20,7 @@
 #ifdef CUI_TEXT_SHAPING
 #include "cui_shape.h"
 #include "cui_bidi.h"
-typedef struct { int font, id, start; float x, y; } cui_shaped_glyph;
+typedef struct { int font, id, start; float x, y, advance; } cui_shaped_glyph;
 typedef struct cui_shaped_line {
     struct cui_shaped_line *next;
     int start, end, font, count;
@@ -38,6 +38,9 @@ typedef struct cui_shaped_paragraph {
     cui_text_layout_line *wrap_lines;
     int wrap_count, wrap_font;
     float wrap_size, wrap_width;
+    int metrics_font;
+    float metrics_size, preferred, minimum;
+    bool metrics_valid, metrics_tabular;
 } cui_shaped_paragraph;
 static void cui__shape_lines_free(cui_ctx *ui, cui_shaped_paragraph *p) {
     while (p->lines) {
@@ -285,6 +288,24 @@ void cui__fonts_shutdown(cui_ctx *ui) {
     ui->atlas_tex = 0;
 }
 
+/* ---- outlines for color layer emoji fonts (cui_emoji.c) ---- */
+
+struct cui__tt { stbtt_fontinfo info; };
+cui__tt *cui__tt_open(cui_ctx *ui, const unsigned char *data, int offset) {
+    cui__tt *t = cui__alloc(ui, sizeof *t);
+    if (!t) return NULL;
+    if (!stbtt_InitFont(&t->info, data, offset)) { cui__free(ui, t); return NULL; }
+    return t;
+}
+void cui__tt_vmetrics(cui__tt *t, int *ascent, int *descent) { int gap; stbtt_GetFontVMetrics(&t->info, ascent, descent, &gap); }
+bool cui__tt_box(cui__tt *t, int gid, float scale, int *x0, int *y0, int *x1, int *y1) {
+    stbtt_GetGlyphBitmapBox(&t->info, gid, scale, scale, x0, y0, x1, y1);
+    return *x1 > *x0 && *y1 > *y0;
+}
+void cui__tt_render(cui__tt *t, int gid, float scale, unsigned char *out, int w, int h, int stride) {
+    stbtt_MakeGlyphBitmap(&t->info, out, w, h, stride, scale, scale, gid);
+}
+
 /* ---- glyph lookup with fallback ---- */
 
 static int cui__glyph_index(cui_font_data *fd, uint32_t cp) {
@@ -424,7 +445,7 @@ bool cui__text_needs_shaping(cui_ctx *ui, const char *text, int len) {
 }
 
 static float cui__shape_run(cui_ctx *ui, cui_font font, float size, const char *text, int len,
-                             bool tabular, bool draw, float x, float y, cui_color color, float max_x);
+                             bool tabular, bool draw, float x, float y, cui_color color, float max_x, float *advances);
 #endif
 
 static float cui__text_width_raw(cui_ctx *ui, cui_font font, float size, const char *text, int len, bool tabular) {
@@ -436,7 +457,7 @@ static float cui__text_width_raw(cui_ctx *ui, cui_font font, float size, const c
         for (int start = 0; start <= len;) {
             int end = start;
             while (end < len && text[end] != '\n') end++;
-            float w = cui__shape_run(ui, font, size, text + start, end - start, tabular, false, 0, 0, (cui_color){0}, 1e30f);
+            float w = cui__shape_run(ui, font, size, text + start, end - start, tabular, false, 0, 0, (cui_color){0}, 1e30f, NULL);
             maxw = CUI_MAX(maxw, w);
             start = end + 1;
         }
@@ -572,7 +593,8 @@ int cui__text_wrap(cui_ctx *ui, cui_font font, float size, const char *text, int
     if (cui__text_needs_shaping(ui, text, len)) {
         font = cui__resolve_font(ui, font);
         if (font < 0) return 0;
-        int requested = -1;
+        cui_direction direction = ui->text_direction ? ui->text_direction : ui->direction;
+        int requested = direction == CUI_DIRECTION_RTL ? 1 : direction == CUI_DIRECTION_LTR ? 0 : -1;
         cui_shaped_paragraph *p = cui__paragraph(ui, text, len, requested);
         if (p && p->wrap_lines && p->wrap_font == font && p->wrap_size == size && p->wrap_width == width) {
             if (lines && max_lines > 0)
@@ -582,13 +604,27 @@ int cui__text_wrap(cui_ctx *ui, cui_font font, float size, const char *text, int
         const char *saved = ui->text_paragraph;
         int saved_len = ui->text_paragraph_len;
         ui->text_paragraph = text; ui->text_paragraph_len = len;
+        /* Shape each paragraph once to locate breaks; verify complete lines below. */
+        float *advances = cui__alloc(ui, ((size_t)len + 1) * sizeof *advances);
+        if (advances) {
+            memset(advances, 0, ((size_t)len + 1) * sizeof *advances);
+            for (int a = 0; a <= len;) {
+                int b = a;
+                while (b < len && text[b] != '\n') b++;
+                cui__shape_run(ui, font, size, text + a, b - a, false, false, 0, 0, (cui_color){0}, 1e30f, advances + a);
+                a = b + 1;
+            }
+            for (int a = 1; a <= len; a++) advances[a] += advances[a - 1];
+        }
         int n = 0, start = 0;
         for (;;) {
-            int end = start, best = start, next = start;
+            int end = start, best = start, next = start, first_end = start;
             float best_width = 0;
             while (end < len && text[end] != '\n') {
                 while (end < len && text[end] != ' ' && text[end] != '\t' && text[end] != '\n') end++;
-                float w = cui__shape_run(ui, font, size, text + start, end - start, false, false, 0, 0, (cui_color){0}, 1e30f);
+                if (first_end == start) first_end = end;
+                float w = advances ? advances[end] - advances[start] :
+                    cui__shape_run(ui, font, size, text + start, end - start, false, false, 0, 0, (cui_color){0}, 1e30f, NULL);
                 if (w > width + 0.01f && best > start) break;
                 best = end; best_width = w;
                 next = end;
@@ -596,12 +632,30 @@ int cui__text_wrap(cui_ctx *ui, cui_font font, float size, const char *text, int
                 if (next == len || text[next] == '\n') break;
                 end = next;
             }
+            /* Joining, kerning and bidi can change at a break. Use exact line widths. */
+            for (;;) {
+                best_width = cui__shape_run(ui, font, size, text + start, best - start, false, false, 0, 0, (cui_color){0}, 1e30f, NULL);
+                if (best_width > width + 0.01f && best > first_end) {
+                    while (best > start && text[best - 1] != ' ' && text[best - 1] != '\t') best--;
+                    while (best > start && (text[best - 1] == ' ' || text[best - 1] == '\t')) best--;
+                    continue;
+                }
+                next = best;
+                while (next < len && (text[next] == ' ' || text[next] == '\t')) next++;
+                end = next;
+                while (end < len && text[end] != ' ' && text[end] != '\t' && text[end] != '\n') end++;
+                if (end == next || best_width > width + 0.01f) break;
+                float w = cui__shape_run(ui, font, size, text + start, end - start, false, false, 0, 0, (cui_color){0}, 1e30f, NULL);
+                if (w > width + 0.01f) break;
+                best = end;
+            }
             if (lines && n < max_lines) lines[n] = (cui_text_layout_line){start, best, best_width};
             n++;
             if (next == len) break;
             start = next;
             if (text[start] == '\n') start++;
         }
+        cui__free(ui, advances);
         ui->text_paragraph = saved; ui->text_paragraph_len = saved_len;
         /* Retain completed breaks, so next frame never remeasures wrap candidates. */
         if (lines && n <= max_lines) {
@@ -667,21 +721,58 @@ int cui__text_wrap(cui_ctx *ui, cui_font font, float size, const char *text, int
 }
 
 float cui__text_min_width(cui_ctx *ui, cui_font font, float size, const char *text, int len) {
-    /* widest word */
+    /* Keep bidi context only for words that already need shaping. */
+#ifdef CUI_TEXT_SHAPING
+    const char *saved = ui->text_paragraph;
+    int saved_len = ui->text_paragraph_len;
+#endif
     font = cui__resolve_font(ui, font);
     float best = 0;
     int ws = 0;
     for (int i = 0; i <= len; i++) {
         if (i == len || text[i] == ' ' || text[i] == '\n' || text[i] == '\t') {
             if (i > ws) {
+#ifdef CUI_TEXT_SHAPING
+                ui->text_paragraph = NULL;
+                if (cui__text_needs_shaping(ui, text + ws, i - ws)) {
+                    ui->text_paragraph = text; ui->text_paragraph_len = len;
+                }
+#endif
                 float w = cui__text_width_raw(ui, font, size, text + ws, i - ws, false);
                 if (w > best) best = w;
             }
             ws = i + 1;
         }
     }
+#ifdef CUI_TEXT_SHAPING
+    ui->text_paragraph = saved; ui->text_paragraph_len = saved_len;
+#endif
     return best;
 }
+
+#ifdef CUI_TEXT_SHAPING
+void cui__text_intrinsics(cui_ctx *ui, cui_font font, float size, const char *text, int len,
+                           bool tabular, float *preferred, float *minimum) {
+    int resolved = cui__resolve_font(ui, font);
+    cui_direction direction = ui->text_direction ? ui->text_direction : ui->direction;
+    int requested = direction == CUI_DIRECTION_RTL ? 1 : direction == CUI_DIRECTION_LTR ? 0 : -1;
+    cui_shaped_paragraph *p = cui__paragraph(ui, text, len, requested);
+    if (p && p->metrics_valid && p->metrics_font == resolved && p->metrics_size == size && p->metrics_tabular == tabular) {
+        *preferred = p->preferred; *minimum = p->minimum; return;
+    }
+    const char *saved = ui->text_paragraph;
+    int saved_len = ui->text_paragraph_len;
+    ui->text_paragraph = text; ui->text_paragraph_len = len;
+    *preferred = cui__text_width_raw(ui, resolved, size, text, len, tabular);
+    *minimum = cui__text_min_width(ui, font, size, text, len);
+    ui->text_paragraph = saved; ui->text_paragraph_len = saved_len;
+    p = cui__paragraph(ui, text, len, requested);
+    if (p) {
+        p->metrics_valid = true; p->metrics_font = resolved; p->metrics_size = size; p->metrics_tabular = tabular;
+        p->preferred = *preferred; p->minimum = *minimum;
+    }
+}
+#endif
 
 /* ---- atlas ---- */
 
@@ -704,6 +795,11 @@ static void cui__atlas_grow(cui_ctx *ui) {
 static bool cui__atlas_pack(cui_ctx *ui, int w, int h, int *ox, int *oy) {
     for (;;) {
         if (ui->pack_x + w + 1 > ui->atlas_w) { ui->pack_x = 1; ui->pack_y += ui->pack_row_h + 1; ui->pack_row_h = 0; }
+        if (ui->pack_x + w + 1 > ui->atlas_w) {   /* wider than a whole row: grow, or it would spill past the row end */
+            if (ui->atlas_w >= CUI_ATLAS_MAX) return false;
+            cui__atlas_grow(ui);
+            continue;
+        }
         if (ui->pack_y + h + 1 <= ui->atlas_h) break;
         if (ui->atlas_w >= CUI_ATLAS_MAX) return false;
         cui__atlas_grow(ui);
@@ -720,7 +816,7 @@ static cui_glyph *cui__glyph_get(cui_ctx *ui, cui_font font, int gi, float px_si
     uint32_t h = cui__hash(key, sizeof key, 77) & 4095;
     for (int i = ui->glyph_buckets[h]; i >= 0; i = ui->glyphs[i].next) {
         cui_glyph *g = &ui->glyphs[i];
-        if (g->key_cp == (uint32_t)gi && g->font == font && g->size_q == sq && g->subpx == subpx) return g;
+        if (g->key_cp == (uint32_t)gi && g->font == font && g->size_q == sq && g->subpx == subpx) { g->stamp = (uint32_t)ui->frame; return g; }
     }
     if (!cui__gamma_ready) {
         for (int i = 0; i < 256; i++) cui__gamma_lut[i] = (uint8_t)(powf(i / 255.0f, 0.82f) * 255.0f + 0.5f);
@@ -732,6 +828,7 @@ static cui_glyph *cui__glyph_get(cui_ctx *ui, cui_font font, int gi, float px_si
     int x0, y0, x1, y1;
     stbtt_GetGlyphBitmapBoxSubpixel(&fd->info, gi, scale, scale, shift, 0, &x0, &y0, &x1, &y1);
     int w = x1 - x0, hgt = y1 - y0;
+    if (w > CUI_ATLAS_MAX - 2 || hgt > CUI_ATLAS_MAX - 2) return NULL;   /* can never fit, so no atlas reset either */
     int ax = 0, ay = 0;
     if (w > 0 && hgt > 0) {
         if (!cui__atlas_pack(ui, w, hgt, &ax, &ay)) { ui->atlas_reset_pending = true; return NULL; }
@@ -752,7 +849,7 @@ static cui_glyph *cui__glyph_get(cui_ctx *ui, cui_font font, int gi, float px_si
     }
     CUI__GROW(ui, ui->glyphs, ui->glyph_count, ui->glyph_cap, 1);
     cui_glyph *g = &ui->glyphs[ui->glyph_count];
-    g->key_cp = (uint32_t)gi; g->font = (uint16_t)font; g->size_q = sq; g->subpx = (uint8_t)subpx;
+    g->key_cp = (uint32_t)gi; g->font = (uint16_t)font; g->size_q = sq; g->subpx = (uint8_t)subpx; g->stamp = (uint32_t)ui->frame;
     g->x0 = (int16_t)x0; g->y0 = (int16_t)y0; g->w = (uint16_t)CUI_MAX(w, 0); g->h = (uint16_t)CUI_MAX(hgt, 0);
     g->ax = (uint16_t)ax; g->ay = (uint16_t)ay;
     g->next = ui->glyph_buckets[h];
@@ -760,7 +857,78 @@ static cui_glyph *cui__glyph_get(cui_ctx *ui, cui_font font, int gi, float px_si
     return &ui->glyphs[ui->glyph_count++];
 }
 
+/* The atlas grows when it fills up, and the glyphs of sizes no longer shown
+ * (after a zoom, a change of display scale, a page that is gone) would keep it
+ * big. Every few seconds, before anything is drawn, the glyphs drawn in the
+ * last five seconds move into the smallest atlas they fill no more than half
+ * of, and the rest are dropped; they are drawn again if they come back. */
+#define CUI__ATLAS_KEEP 300   /* frames */
+typedef struct { uint16_t h; int i; } cui__glyph_ord;
+static int cui__glyph_ord_cmp(const void *a, const void *b) {
+    const cui__glyph_ord *x = a, *y = b;
+    return x->h != y->h ? (int)y->h - (int)x->h : x->i - y->i;
+}
+static void cui__atlas_compact(cui_ctx *ui) {
+    uint32_t now = (uint32_t)ui->frame;
+    size_t area = 0;
+    int live = 0, maxw = 0;
+    for (int i = 0; i < ui->glyph_count; i++) {
+        cui_glyph *g = &ui->glyphs[i];
+        if (now - g->stamp > CUI__ATLAS_KEEP) continue;
+        area += (size_t)(g->w + 1) * (size_t)(g->h + 1);
+        if (g->w > maxw) maxw = g->w;
+        live++;
+    }
+    int nw = ui->atlas_w;
+    while (nw > CUI_ATLAS_MIN && area * 2 <= (size_t)(nw / 2) * (size_t)(nw / 2)) nw /= 2;
+    while (nw < maxw + 2) nw *= 2;   /* the widest glyph kept must fit in a row */
+    if (nw >= ui->atlas_w) return;
+    cui__glyph_ord *ord = cui__alloc(ui, sizeof *ord * (size_t)CUI_MAX(live, 1));
+    cui_glyph *ng = cui__alloc(ui, sizeof *ng * (size_t)CUI_MAX(live, 1));
+    uint8_t *na = cui__alloc(ui, (size_t)nw * (size_t)nw);
+    if (!ord || !ng || !na) { cui__free(ui, ord); cui__free(ui, ng); cui__free(ui, na); return; }
+    int n = 0;
+    for (int i = 0; i < ui->glyph_count; i++)
+        if (now - ui->glyphs[i].stamp <= CUI__ATLAS_KEEP) ord[n++] = (cui__glyph_ord){ ui->glyphs[i].h, i };
+    qsort(ord, (size_t)n, sizeof *ord, cui__glyph_ord_cmp);   /* tall first: shelves waste less */
+    memset(na, 0, (size_t)nw * (size_t)nw);
+    int px = 1, py = 1, row = 0;
+    for (int k = 0; k < n; k++) {
+        cui_glyph g = ui->glyphs[ord[k].i];
+        if (g.w > 0 && g.h > 0) {
+            if (px + g.w + 1 > nw) { px = 1; py += row + 1; row = 0; }
+            if (py + g.h + 1 > nw) { cui__free(ui, ord); cui__free(ui, ng); cui__free(ui, na); return; }   /* does not fit after all */
+            for (int y = 0; y < g.h; y++)
+                memcpy(na + (size_t)(py + y) * (size_t)nw + (size_t)px, ui->atlas + (size_t)(g.ay + y) * (size_t)ui->atlas_w + g.ax, g.w);
+            g.ax = (uint16_t)px; g.ay = (uint16_t)py;
+            px += g.w + 1;
+            if (g.h > row) row = g.h;
+        }
+        ng[k] = g;
+    }
+    cui__free(ui, ord);
+    cui__free(ui, ui->glyphs);
+    cui__free(ui, ui->atlas);
+    ui->glyphs = ng; ui->glyph_count = n; ui->glyph_cap = CUI_MAX(n, 1);
+    ui->atlas = na; ui->atlas_w = ui->atlas_h = nw;
+    ui->pack_x = px; ui->pack_y = py; ui->pack_row_h = row;
+    for (int i = 0; i < 4096; i++) ui->glyph_buckets[i] = -1;
+    for (int i = 0; i < n; i++) {
+        cui_glyph *g = &ui->glyphs[i];
+        uint32_t key[3] = { g->key_cp, (uint32_t)g->font | ((uint32_t)g->size_q << 16), (uint32_t)g->subpx };
+        uint32_t h = cui__hash(key, sizeof key, 77) & 4095;
+        g->next = ui->glyph_buckets[h];
+        ui->glyph_buckets[h] = i;
+    }
+    ui->atlas_dirty = true;
+    ui->dirty_x0 = 0; ui->dirty_y0 = 0; ui->dirty_x1 = nw; ui->dirty_y1 = nw;
+}
+
 void cui__fonts_begin_frame(cui_ctx *ui) {
+    if (!ui->atlas_reset_pending && ui->atlas_w > CUI_ATLAS_MIN && ui->frame - ui->atlas_check_frame >= CUI__ATLAS_KEEP) {
+        ui->atlas_check_frame = ui->frame;
+        cui__atlas_compact(ui);
+    }
     if (!ui->atlas_reset_pending) return;
     ui->atlas_reset_pending = false;
     ui->glyph_count = 0;
@@ -807,7 +975,7 @@ static uint32_t cui__shape_script(uint32_t cp) {
 }
 
 static float cui__shape_run(cui_ctx *ui, cui_font font, float size, const char *text, int len,
-                             bool tabular, bool draw, float x, float y, cui_color color, float max_x) {
+                             bool tabular, bool draw, float x, float y, cui_color color, float max_x, float *advances) {
     cui_font_data *base = &ui->fonts[font];
     const char *paragraph = text;
     int plen = len, line_start = 0;
@@ -820,7 +988,8 @@ static float cui__shape_run(cui_ctx *ui, cui_font font, float size, const char *
         while (pe < plen && paragraph[pe] != '\n') pe++;
         paragraph += ps; plen = pe - ps; line_start -= ps;
     }
-    int requested = -1;
+    cui_direction direction = ui->text_direction ? ui->text_direction : ui->direction;
+    int requested = direction == CUI_DIRECTION_RTL ? 1 : direction == CUI_DIRECTION_LTR ? 0 : -1;
     cui_shaped_paragraph *p = cui__paragraph(ui, paragraph, plen, requested);
     if (!p) return 0;
     cui_shaped_line *cached = p->lines;
@@ -897,7 +1066,7 @@ static float cui__shape_run(cui_ctx *ui, cui_font font, float size, const char *
                     cui_shape_glyph *g = &input[k];
                     CUI__GROW(ui, glyphs, glyph_count, glyph_cap, 1);
                     glyphs[glyph_count++] = (shaped_glyph){ gf, g->id, g->cluster,
-                        span->width + g->x * em, g->y * em };
+                        span->width + g->x * em, g->y * em, g->advance * em };
                     span->width += g->advance * em;
                     span->count++;
                 }
@@ -922,6 +1091,8 @@ static float cui__shape_run(cui_ctx *ui, cui_font font, float size, const char *
     cui__free(ui, order); cui__free(ui, levels);
     cached->width = pen; cached->next = p->lines; p->lines = cached; p->line_count++;
 paint:
+    if (advances) for (int j = 0; j < cached->count; j++)
+        advances[cached->glyphs[j].start + 1] += cached->glyphs[j].advance;
     if (draw) {
         float scale = ui->scale;
         float baseline = roundf((y + base->ascent * size) * scale);
@@ -962,7 +1133,7 @@ static void cui__draw_run(cui_ctx *ui, cui_font font, float size, float x, float
     if (color.a == 0) return;
 #ifdef CUI_TEXT_SHAPING
     if (cui__text_needs_shaping(ui, text, len)) {
-        cui__shape_run(ui, font, size, text, len, tabular, true, x, y, color, max_x);
+        cui__shape_run(ui, font, size, text, len, tabular, true, x, y, color, max_x, NULL);
         return;
     }
 #endif
@@ -1036,10 +1207,20 @@ void cui__draw_text_ellipsis(cui_ctx *ui, cui_font font, float size, float x, fl
         cut_w = it.x;
     }
     while (cut > 0 && text[cut - 1] == ' ') { cut--; cut_w = cui__text_width(ui, font, size, text, cut, tabular); }
-    cui__draw_run(ui, font, size, x, y, color, text, cut, tabular, 1e30f);
+    /* right-to-left text ends on the left, so its ellipsis goes there */
+    bool rtl = false;
+#ifdef CUI_TEXT_SHAPING
+    for (int at = 0; at < len;) {
+        uint32_t cp;
+        at += cui__utf8_decode(text + at, len - at, &cp);
+        int dir = cui__bidi_strong_direction(cp);
+        if (dir >= 0) { rtl = dir == 1; break; }
+    }
+#endif
+    cui__draw_run(ui, font, size, rtl ? x + ew : x, y, color, text, cut, tabular, 1e30f);
     cui__text_fx_fn fx = ui->text_fx;
     ui->text_fx = NULL;   /* the ellipsis is not part of the text */
-    cui__draw_run(ui, font, size, x + cut_w, y, color, ell, 3, false, 1e30f);
+    cui__draw_run(ui, font, size, rtl ? x : x + cut_w, y, color, ell, 3, false, 1e30f);
     ui->text_fx = fx;
 }
 
